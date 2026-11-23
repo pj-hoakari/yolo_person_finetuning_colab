@@ -56,16 +56,14 @@ class EvaluationCellTest(unittest.TestCase):
         ))
 
     def test_saved_and_explicit_weights(self):
-        weights, images, counts = self.inputs()
+        weights = self.inputs()
         self.assertEqual(weights, self.run / "final/weights/best.pt")
-        self.assertEqual(len(images), 1)
-        self.assertEqual(counts, [1, 1])
         self.ns["check_det_dataset"].assert_called_once_with(str(self.data), autodownload=False)
         local = self.run / "weights/best.pt"
         local.parent.mkdir()
         local.write_bytes(b"local best")
-        self.assertEqual(self.inputs()[0], local)
-        self.assertEqual(self.ns["evaluation_inputs"](self.run, weights, self.data, "val")[0], weights)
+        self.assertEqual(self.inputs(), local)
+        self.assertEqual(self.ns["evaluation_inputs"](self.run, weights, self.data, "val"), weights)
 
     def test_missing_weights_and_yaml_fail(self):
         with self.assertRaises(FileNotFoundError):
@@ -88,10 +86,7 @@ class EvaluationCellTest(unittest.TestCase):
         with self.assertRaisesRegex(FileNotFoundError, "background.txt"):
             self.inputs()
         (self.labels / "background.txt").write_text("")
-        self.assertEqual(self.inputs()[2], [1, 1])
-        (self.labels / "a.txt").write_text("")
-        with self.assertRaisesRegex(ValueError, "0件"):
-            self.inputs()
+        self.inputs()
 
     def test_invalid_labels(self):
         for label in ("2 .5 .5 .2 .2", "0 nan .5 .2 .2", "0 .5 .5 0 .2",
@@ -165,11 +160,21 @@ class EvaluationCellTest(unittest.TestCase):
         self.assertIn("80.0%", (result_dir / "evaluation_report.html").read_text())
         self.assertEqual(self.ns["Image"].call_count, 4)
 
-    def test_corrupt_images_or_dropped_labels_stop_reporting(self):
-        for seen, counts in ((0, (1, 1)), (1, (1, 0))):
-            self.mock_model(seen, counts)
-            with self.assertRaisesRegex(ValueError, "評価件数"):
-                self.evaluate()
+    def test_report_uses_evaluated_counts(self):
+        with (self.labels / "a.txt").open("a") as stream:
+            stream.write("0 0.5 0.5 0.4 0.8\n")
+        (self.images / "skipped.jpg").write_bytes(b"corrupt image")
+        (self.labels / "skipped.txt").write_text("1 0.5 0.2 0.1 0.1\n")
+        _, result_dir = self.mock_model(seen=1, counts=(1, 1))
+        self.evaluate()
+        summary = json.loads((result_dir / "evaluation_summary.json").read_text())
+        self.assertEqual(summary["images"], 1)
+        self.assertEqual([row["instances"] for row in summary["classes"]], [1, 1])
+
+    def test_no_evaluated_labels_still_stops_reporting(self):
+        self.mock_model(counts=(0, 0))
+        with self.assertRaisesRegex(ValueError, "0件"):
+            self.evaluate()
 
     def test_pretrained_coco_model_rejected_before_inference(self):
         model, _ = self.mock_model()
