@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="ja" data-register="instrument">
+<head>
+<title>Colabで正解枠と予測枠を照合する</title>
+<link rel="stylesheet" href="kit.css" data-ve-kit>
+<style>
+.box-truth{fill:none;stroke:var(--text);stroke-width:2;stroke-dasharray:6 4}
+.box-pred{fill:none;stroke:var(--accent);stroke-width:3}
+.cases .case{min-width:0}
+code{overflow-wrap:anywhere}
+</style>
+</head>
+<body><main>
+<header>
+<p class="eyebrow">CrowdHuman · person / head · Colab</p>
+<h1>正解枠と予測枠で検出精度を確かめる</h1>
+<p class="lead">ノートブックの「評価」セルは、画像と正解ラベルから人物・頭部の検出指標を計算します。</p>
+</header>
+<figure>
+<ve-flow label="評価画像からモデルが枠を予測し、正解ラベルと照合して適合率・再現率・APを計算する">
+<ve-node id="images" at="1 1" sub="val / test">評価画像</ve-node>
+<ve-node id="model" at="2 1" sub="best.pt">予測枠</ve-node>
+<ve-node id="labels" at="1 2" sub="YOLO形式">正解枠</ve-node>
+<ve-node id="match" at="2 2" key sub="クラス＋重なり">P / R / AP</ve-node>
+<ve-edge from="images" to="model" label="モデルで推論"/>
+<ve-edge from="labels" to="match" label="正解を渡す"/>
+<ve-edge from="model" to="match" label="予測を照合" hot/>
+</ve-flow>
+<figcaption>画像と正解ラベルを用意すると、予測の正確さと見逃しを分けて評価できます。</figcaption>
+</figure>
+<section>
+<h2>一致・誤検出・見逃しを分ける</h2>
+<p>破線は正解枠、実線は予測枠です。図は仕組みの説明用で、実モデルの結果ではありません。</p>
+<figure>
+<div class="cases">
+<div class="case"><span class="chip ok">一致 · TP</span><h3>正解の位置を検出</h3>
+<svg class="ve-mini" viewBox="0 0 240 150" role="img" aria-label="正解枠と予測枠が重なる">
+<rect class="box-truth" x="65" y="20" width="80" height="100"/><rect class="box-pred" x="72" y="24" width="80" height="100"/>
+</svg></div>
+<div class="case"><span class="chip risk">誤検出 · FP</span><h3>正解に対応しない枠</h3>
+<svg class="ve-mini" viewBox="0 0 240 150" role="img" aria-label="正解枠のない場所に予測枠がある">
+<rect class="box-pred" x="72" y="24" width="80" height="100"/>
+</svg></div>
+<div class="case"><span class="chip warn">見逃し · FN</span><h3>正解の位置に予測がない</h3>
+<svg class="ve-mini" viewBox="0 0 240 150" role="img" aria-label="正解枠があるが予測枠がない">
+<rect class="box-truth" x="65" y="20" width="80" height="100"/>
+</svg></div>
+</div>
+<figcaption>適合率は検出の正確さ、再現率は正解を見つけた割合を示します。</figcaption>
+</figure>
+<p>適合率 = TP ÷ (TP + FP)。再現率 = TP ÷ (TP + FN)。正解とするには、クラスの一致と枠の十分な重なりが必要です。</p>
+</section>
+<section>
+<h2>既存valと独立したtestを区別する</h2>
+<figure>
+<ve-flow label="既存valはモデル選択と再評価に使い、独立testはモデルを決めた後の最終評価に使う">
+<ve-node id="val" at="1 1" sub="初期設定">既存val</ve-node>
+<ve-node id="selection" at="2 1" sub="学習中に使用">選択・再評価</ve-node>
+<ve-node id="test" at="1 2" sub="未使用の画像">独立test</ve-node>
+<ve-node id="final" at="2 2" key sub="ラベル必須">最終評価</ve-node>
+<ve-edge from="val" to="selection" label="精度を確認"/>
+<ve-edge from="test" to="final" label="確定モデルを評価" hot/>
+</ve-flow>
+<figcaption>初期設定は既存valの再評価です。独立testを使う場合はデータと分割を指定してください。</figcaption>
+</figure>
+<p><code>EVAL_DATA_YAML</code> に正解ラベル付きデータのYAML、<code>EVAL_SPLIT</code> に <code>test</code> を指定します。画像だけでは数値評価ができません。</p>
+</section>
+<section>
+<h2>数値と枠を両方確認する</h2>
+<p>評価セルは人物・頭部ごとの適合率、再現率、APを棒と数値で表示します。正解枠と予測枠の例も表示します。評価前に実測値は掲載しません。</p>
+<p>APは信頼度を変えた適合率・再現率の曲線から計算します。P/Rは平均F1が最大となる信頼度での集計です。塗りつぶした無視領域を含むデータの評価はCrowdHuman公式評価とは異なります。</p>
+<p>HTML・CSV・JSON・図は <code>EVAL_RESULTS_DIR</code> に保存します。Colabローカルのため、リセット前に必要なファイルを保存してください。</p>
+</section>
+<section class="sources" aria-label="参照元">
+<p class="ve-label">参照元</p>
+<p><a href="../yolo_person_finetuning.ipynb">評価セルのあるノートブック</a> · <a href="https://github.com/ultralytics/ultralytics/blob/v8.4.0/ultralytics/models/yolo/detect/val.py">Ultralyticsの評価処理</a> · <a href="https://github.com/ultralytics/ultralytics/blob/v8.4.0/ultralytics/utils/metrics.py">指標の計算</a></p>
+</section>
+</main></body>
+</html>
