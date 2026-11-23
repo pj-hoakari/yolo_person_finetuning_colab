@@ -47,6 +47,9 @@ class EvaluationCellTest(unittest.TestCase):
             ultralytics=SimpleNamespace(__version__="8.4.0"),
             torch=SimpleNamespace(cuda=SimpleNamespace(is_available=lambda: False)),
             display=Mock(), HTML=lambda value: value, Image=Mock(),
+            smooth=Mock(side_effect=lambda values, fraction: SimpleNamespace(
+                argmax=lambda: max(range(len(values)), key=values.__getitem__),
+            )),
         )
         exec(compile(ast.Module(body=definitions, type_ignores=[]), "evaluation", "exec"), self.ns)
 
@@ -128,7 +131,10 @@ class EvaluationCellTest(unittest.TestCase):
             (result_dir / name).touch()
         metrics = SimpleNamespace(
             box=SimpleNamespace(ap_class_index=[0, 1], class_result=lambda i: (.8, .6, .7, .5),
-                                mean_results=lambda: [.8, .6, .7, .5]),
+                                mean_results=lambda: [.8, .6, .7, .5],
+                                f1_curve=[[.1, .9, .2], [.8, .4, .1]],
+                                p_curve=[[.9, .75, .4], [.7, .5, .2]],
+                                r_curve=[[.2, .85, .9], [.8, .9, 1.]]),
             nt_per_class=counts,
         )
         model = SimpleNamespace(names={0: "person", 1: "head"}, model=object(), callbacks={})
@@ -138,9 +144,9 @@ class EvaluationCellTest(unittest.TestCase):
         ))
         return model, result_dir
 
-    def evaluate(self):
+    def evaluate(self, baseline=False):
         with patch.object(tempfile, "mkdtemp", return_value=str(self.root / "evaluation")):
-            return self.ns["evaluate_detection"](self.run, None, self.data, "test", 640, 8)
+            return self.ns["evaluate_detection"](self.run, None, self.data, "test", 640, 8, baseline=baseline)
 
     def test_fp32_call_and_reports(self):
         model, result_dir = self.mock_model()
@@ -182,6 +188,58 @@ class EvaluationCellTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.evaluate()
         self.ns["DetectionValidator"].assert_not_called()
+
+    def test_baseline_evaluates_person_without_treating_head_as_bicycle(self):
+        model, result_dir = self.mock_model(counts=[1] + [0] * 79)
+        model.names = {i: f'class_{i}' for i in range(80)}
+        model.names.update({0: "person", 1: "bicycle"})
+        validator = self.ns["DetectionValidator"].return_value
+        validator.metrics.box.ap_class_index = [0]
+        self.evaluate(baseline=True)
+        args = self.ns["DetectionValidator"].call_args.kwargs["args"]
+        self.assertEqual(args["classes"], [0])
+        self.assertFalse(args["plots"])
+        summary = json.loads((result_dir / "evaluation_summary.json").read_text())
+        self.assertEqual(summary["evaluation_classes"], [0])
+        self.assertEqual([row["class"] for row in summary["classes"]], ["person"])
+
+    def test_person_comparison_uses_person_f1_threshold(self):
+        self.mock_model()
+        metrics = self.ns["DetectionValidator"].return_value.metrics
+        row = self.ns["person_comparison_row"](metrics)
+        self.assertEqual(row["precision"], .75)
+        self.assertEqual(row["recall"], .85)
+        self.assertEqual(row["AP50-95"], .5)
+        self.ns["smooth"].assert_called_once_with(metrics.box.f1_curve[0], .1)
+        metrics.nt_per_class = [0, 1]
+        with self.assertRaisesRegex(ValueError, "人物の正解枠が0件"):
+            self.ns["person_comparison_row"](metrics)
+
+    def test_comparison_saves_values_and_differences(self):
+        _, fine_dir = self.mock_model()
+        fine, _ = self.evaluate()
+        base_dir = self.root / "baseline"
+        base_dir.mkdir()
+        base = SimpleNamespace(nt_per_class=[1] + [0] * 79, box=SimpleNamespace(
+            ap_class_index=[0], class_result=lambda i: (.5, .4, .45, .3),
+            f1_curve=[[.1, .8, .2]], p_curve=[[.8, .55, .3]], r_curve=[[.1, .65, .9]],
+        ))
+        (base_dir / "evaluation_summary.json").write_text(json.dumps({"images": 1}))
+        weights = self.root / "yolo26n.pt"
+        weights.write_bytes(b"mock original weights")
+        evaluate = Mock(return_value=(base, base_dir))
+        with patch.dict(self.ns, evaluate_detection=evaluate):
+            comparison = self.ns["compare_with_pretrained"](
+                fine, fine_dir, self.run, weights, self.data, "test", 640, 8,
+            )
+        evaluate.assert_called_once_with(self.run, weights, self.data, "test", 640, 8, baseline=True)
+        self.assertAlmostEqual(comparison["difference"]["AP50"], .25)
+        self.assertAlmostEqual(comparison["difference"]["precision"], .2)
+        with (fine_dir / "comparison_metrics.csv").open() as stream:
+            rows = list(csv.DictReader(stream))
+        self.assertEqual([row["model"] for row in rows], ["元のyolo26n", "学習後"])
+        self.assertIn("+25.0 pt", (fine_dir / "comparison_report.html").read_text())
+        self.assertTrue((fine_dir / "comparison_summary.json").is_file())
 
 
 if __name__ == "__main__":

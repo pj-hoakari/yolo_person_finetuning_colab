@@ -10,6 +10,7 @@ from pathlib import Path
 import shutil
 import tempfile
 import unittest
+from unittest.mock import patch
 import zipfile
 
 from PIL import Image
@@ -104,7 +105,7 @@ class IgnoreMaskTest(unittest.TestCase):
 
     def test_pipeline_masks_both_splits_and_reuses_originals(self):
         data, original = self.dataset()
-        before = {path: path.read_bytes() for path in data.rglob('*') if path.is_file()}
+        before = {path: path.read_bytes() for path in (data / 'raw').rglob('*') if path.is_file()}
         output = self.root / 'prepared'
         self.ns['prepare_dataset'](data, output)
         for split in ('train', 'val'):
@@ -120,9 +121,105 @@ class IgnoreMaskTest(unittest.TestCase):
         self.assertEqual(report['train']['masked_images'], 1)
         self.assertEqual(report['val']['masked_regions'], 2)
         first = {path: path.read_bytes() for path in (output / 'images').rglob('*.jpg')}
-        self.ns['prepare_dataset'](data, output)
+        with patch.dict(self.ns, prepare_image=unittest.mock.Mock(side_effect=AssertionError('再加工しました'))):
+            self.ns['prepare_dataset'](data, output)
         self.assertEqual(first, {path: path.read_bytes() for path in (output / 'images').rglob('*.jpg')})
-        self.assertEqual(before, {path: path.read_bytes() for path in data.rglob('*') if path.is_file()})
+        self.assertEqual(before, {path: path.read_bytes() for path in (data / 'raw').rglob('*') if path.is_file()})
+
+    def test_processed_zip_restores_without_processing(self):
+        data, _ = self.dataset()
+        output = self.root / 'prepared'
+        self.ns['prepare_dataset'](data, output)
+        expected = {str(p.relative_to(output)): p.read_bytes() for kind in ('images', 'labels')
+                    for p in (output / kind).rglob('*') if p.is_file()}
+        cache_zip, = (data / 'prepared_ignore_masked').glob('*.zip')
+        with zipfile.ZipFile(cache_zip) as archive:
+            self.assertFalse(any('.original_images' in name for name in archive.namelist()))
+        restored = self.root / 'new_session'
+        with patch.dict(self.ns,
+                        prepare_image=unittest.mock.Mock(side_effect=AssertionError('再加工しました')),
+                        labels_for_record=unittest.mock.Mock(side_effect=AssertionError('再変換しました'))):
+            yaml_path = self.ns['prepare_dataset'](data, restored)
+        actual = {str(p.relative_to(restored)): p.read_bytes() for kind in ('images', 'labels')
+                  for p in (restored / kind).rglob('*') if p.is_file()}
+        self.assertEqual(expected, actual)
+        self.assertIn(str(restored.resolve()), yaml_path.read_text())
+
+    def test_existing_complete_output_is_archived_without_processing(self):
+        data, _ = self.dataset()
+        output = self.root / 'prepared'
+        self.ns['prepare_dataset'](data, output)
+        shutil.rmtree(data / 'prepared_ignore_masked')
+        with patch.dict(self.ns, prepare_image=unittest.mock.Mock(side_effect=AssertionError('再加工しました'))):
+            self.ns['prepare_dataset'](data, output)
+        self.assertEqual(len(list((data / 'prepared_ignore_masked').glob('*.zip'))), 1)
+
+    def test_corrupt_zip_is_rejected_before_restore(self):
+        data, _ = self.dataset()
+        self.ns['prepare_dataset'](data, self.root / 'prepared')
+        cache_zip, = (data / 'prepared_ignore_masked').glob('*.zip')
+        cache_zip.write_bytes(b'corrupt archive')
+        restored = self.root / 'restored'
+        with self.assertRaisesRegex(ValueError, 'SHA-256'):
+            self.ns['prepare_dataset'](data, restored)
+        self.assertFalse(restored.exists())
+
+    def test_unsafe_zip_paths_are_rejected(self):
+        data, _ = self.dataset()
+        output = self.root / 'prepared'
+        self.ns['prepare_dataset'](data, output)
+        config = json.loads((output / '.build_config.json').read_text())
+        cache_zip = self.root / 'unsafe.zip'
+        with zipfile.ZipFile(cache_zip, 'w') as archive:
+            archive.writestr('.build_config.json', json.dumps(config))
+            archive.writestr('../escaped.txt', 'unsafe')
+        cache_zip.with_suffix('.json').write_text(json.dumps({
+            'size': cache_zip.stat().st_size, 'sha256': self.ns['sha256_file'](cache_zip),
+        }))
+        with self.assertRaisesRegex(ValueError, '不正なパス'):
+            self.ns['restore_prepared_dataset'](self.root / 'restored', config, cache_zip)
+        self.assertFalse((self.root / 'escaped.txt').exists())
+
+    def test_failed_save_retries_without_processing(self):
+        data, _ = self.dataset()
+        output = self.root / 'prepared'
+        real_atomic_text = self.ns['atomic_text']
+
+        def fail_cache_metadata(path, text):
+            if path.parent.name == 'prepared_ignore_masked':
+                raise OSError('Drive write failure')
+            real_atomic_text(path, text)
+
+        with patch.dict(self.ns, atomic_text=fail_cache_metadata):
+            with self.assertRaisesRegex(OSError, 'Drive write failure'):
+                self.ns['prepare_dataset'](data, output)
+        self.assertTrue((output / 'preparation_report.json').is_file())
+        self.assertFalse(list((data / 'prepared_ignore_masked').glob('*.json')))
+        with patch.dict(self.ns, prepare_image=unittest.mock.Mock(side_effect=AssertionError('再加工しました'))):
+            self.ns['prepare_dataset'](data, output)
+        self.assertEqual(len(list((data / 'prepared_ignore_masked').glob('*.json'))), 1)
+
+    def test_interrupted_restore_is_not_reused_as_complete(self):
+        data, _ = self.dataset()
+        self.ns['prepare_dataset'](data, self.root / 'prepared')
+        restored = self.root / 'restored'
+        real_extract = zipfile.ZipFile.extract
+        calls = 0
+
+        def interrupted_extract(archive, member, target):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                raise OSError('interrupted restore')
+            return real_extract(archive, member, target)
+
+        with patch.object(zipfile.ZipFile, 'extract', autospec=True, side_effect=interrupted_extract):
+            with self.assertRaisesRegex(OSError, 'interrupted restore'):
+                self.ns['prepare_dataset'](data, restored)
+        self.assertFalse((restored / 'preparation_report.json').exists())
+        with patch.dict(self.ns, prepare_image=unittest.mock.Mock(side_effect=AssertionError('再加工しました'))):
+            self.ns['prepare_dataset'](data, restored)
+        self.assertTrue((restored / 'preparation_report.json').is_file())
 
     def test_old_preparation_config_is_rejected(self):
         data, _ = self.dataset()
