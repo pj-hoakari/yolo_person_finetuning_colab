@@ -73,6 +73,49 @@ class IgnoreMaskTest(unittest.TestCase):
         self.assertEqual(counts['invalid_ignore_boxes'], 1)
         self.assertEqual(counts['masked_images'], 0)
 
+    def test_mask_preserves_valid_person_and_head_boxes(self):
+        source, target = self.root / 'original.jpg', self.root / 'output.jpg'
+        Image.new('RGB', (64, 64), (200, 200, 200)).save(source)
+        record = {'gtboxes': [
+            {'tag': 'mask', 'fbox': [0, 0, 64, 64]},
+            {'tag': 'person', 'vbox': [8.5, 16.25, 24, 24],
+             'hbox': [40.25, 1.5, 15, 12]},
+            {'tag': 'person', 'vbox': [0, 0, 0, 0], 'hbox': [-4, -4, 10, 10]},
+            {'tag': 'person', 'vbox': [40, 40, 16, 16],
+             'hbox': [20, 48, 8, 8], 'head_attr': {'ignore': 1}},
+            {'tag': 'person', 'vbox': [4, 48, 8, 8],
+             'hbox': [4, 48, 4, 4], 'extra': {'ignore': 1}},
+        ]}
+        real_save = Image.Image.save
+        pixels = []
+
+        def capture_before_jpeg(image, path, **kwargs):
+            pixels.append(image.copy())
+            real_save(image, path, **kwargs)
+
+        with patch.object(Image.Image, 'save', autospec=True, side_effect=capture_before_jpeg):
+            self.ns['prepare_image'](source, target, record)
+        self.assertEqual(len(pixels), 1)
+        for y in range(64):
+            for x in range(64):
+                protected = (8 <= x < 33 and 16 <= y < 41
+                             or 40 <= x < 56 and 1 <= y < 14
+                             or 0 <= x < 6 and 0 <= y < 6
+                             or 40 <= x < 56 and 40 <= y < 56)
+                expected = (200, 200, 200) if protected else (114, 114, 114)
+                self.assertEqual(pixels[0].getpixel((x, y)), expected, (x, y))
+        lines, _ = self.ns['labels_for_record'](record, 64, 64)
+        self.assertEqual([line.split()[0] for line in lines], ['0', '1', '1', '0'])
+
+    def test_ignored_head_inside_valid_person_preserves_original_bytes(self):
+        source, target = self.root / 'original.jpg', self.root / 'output.jpg'
+        Image.new('RGB', (64, 64), (200, 200, 200)).save(source)
+        record = {'gtboxes': [{'tag': 'person', 'vbox': [0, 0, 32, 32],
+                              'hbox': [8, 0, 16, 8], 'head_attr': {'ignore': 1}}]}
+        _, _, counts = self.ns['prepare_image'](source, target, record)
+        self.assertEqual(target.read_bytes(), source.read_bytes())
+        self.assertEqual(counts['masked_images'], 0)
+
     def dataset(self):
         data = self.root / 'drive'
         annotations = data / 'raw/annotations'
@@ -111,7 +154,7 @@ class IgnoreMaskTest(unittest.TestCase):
         for split in ('train', 'val'):
             with Image.open(output / 'images' / split / f'{split}_masked.jpg') as image:
                 self.assertEqual(image.getpixel((8, 8)), (114, 114, 114))
-                self.assertEqual(image.getpixel((40, 40)), (114, 114, 114))
+                self.assertEqual(image.getpixel((40, 40)), (200, 200, 200))
                 self.assertEqual(image.getpixel((56, 56)), (200, 200, 200))
             self.assertEqual((output / '.original_images' / split / f'{split}_masked.jpg').read_bytes(), original)
             lines = (output / 'labels' / split / f'{split}_masked.txt').read_text().splitlines()
@@ -237,6 +280,7 @@ class IgnoreMaskTest(unittest.TestCase):
         config = json.loads(marker.read_text())
         self.assertEqual(config['ignore_mask']['fill'], [114, 114, 114])
         config['ignore_mask']['fill'] = [0, 0, 0]
+        del config['ignore_mask']['protect']
         marker.write_text(json.dumps(config))
         target = output / 'images/train/train_masked.jpg'
         Image.new('RGB', (64, 64), (0, 0, 0)).save(target)
@@ -246,6 +290,42 @@ class IgnoreMaskTest(unittest.TestCase):
             self.assertEqual(image.getpixel((56, 56)), (200, 200, 200))
         self.assertEqual((output / '.original_images/train/train_masked.jpg').read_bytes(), original)
         self.assertEqual(json.loads(marker.read_text())['ignore_mask']['fill'], [114, 114, 114])
+
+    def test_legacy_mask_cache_is_rebuilt_once_from_raw_images(self):
+        data, original = self.dataset()
+        output = self.root / 'prepared'
+        self.ns['prepare_dataset'](data, output)
+        marker = output / '.build_config.json'
+        config = json.loads(marker.read_text())
+        self.assertEqual(config['ignore_mask']['protect'], 'valid_person_vbox+head_hbox')
+        legacy = json.loads(marker.read_text())
+        del legacy['ignore_mask']['protect']
+        marker.write_text(json.dumps(legacy))
+        for split in ('train', 'val'):
+            Image.new('RGB', (64, 64), (114, 114, 114)).save(
+                output / 'images' / split / f'{split}_masked.jpg')
+        shutil.rmtree(data / 'prepared_ignore_masked')
+        old_key = hashlib.sha256(json.dumps(legacy, sort_keys=True).encode()).hexdigest()
+        old_zip = data / 'prepared_ignore_masked' / f'{old_key}.zip'
+        self.ns['save_prepared_dataset'](output, old_zip)
+        old_bytes = old_zip.read_bytes()
+        shutil.rmtree(output / '.original_images')
+
+        self.ns['prepare_dataset'](data, output)
+        self.assertEqual(json.loads(marker.read_text()), config)
+        self.assertEqual(len(list((data / 'prepared_ignore_masked').glob('*.zip'))), 2)
+        self.assertEqual(old_zip.read_bytes(), old_bytes)
+        for split in ('train', 'val'):
+            with Image.open(output / 'images' / split / f'{split}_masked.jpg') as image:
+                self.assertEqual(image.getpixel((8, 8)), (114, 114, 114))
+                self.assertEqual(image.getpixel((40, 40)), (200, 200, 200))
+            self.assertEqual((output / '.original_images' / split / f'{split}_masked.jpg').read_bytes(), original)
+        with patch.dict(self.ns, prepare_image=unittest.mock.Mock(side_effect=AssertionError('再加工しました'))):
+            self.ns['prepare_dataset'](data, output)
+            restored = self.root / 'restored'
+            self.ns['prepare_dataset'](data, restored)
+        with Image.open(restored / 'images/train/train_masked.jpg') as image:
+            self.assertEqual(image.getpixel((40, 40)), (200, 200, 200))
 
 
 if __name__ == '__main__':
