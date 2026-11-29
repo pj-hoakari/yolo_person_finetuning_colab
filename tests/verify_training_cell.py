@@ -15,7 +15,7 @@ import shutil
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import zipfile
 
 import torch
@@ -46,6 +46,20 @@ class RecordingDetectionTrainer:
         self.args = SimpleNamespace(**overrides)
         self.callbacks = {}
         self.save_dir = Path(overrides['project']) / overrides['name']
+        self.stopper = SimpleNamespace(best_epoch=0, best_fitness=0.0, possible_stop=False)
+        self.stop = False
+        self.last = self.save_dir / 'weights/last.pt'
+        self.best = self.save_dir / 'weights/best.pt'
+        self.csv = self.save_dir / 'results.csv'
+
+    def _setup_train(self):
+        self.model = torch.nn.Linear(1, 1)
+        self.validator = Mock(args=SimpleNamespace(half=True, plots=False, compile=True),
+                              return_value={'fitness': 0.5})
+        self.run_callbacks('on_pretrain_routine_end')
+
+    def plot_metrics(self):
+        (self.save_dir / 'results.png').write_bytes(b'plot placeholder')
 
     def add_callback(self, event, callback):
         self.callbacks[event] = callback
@@ -86,8 +100,8 @@ class TrainingCellTest(unittest.TestCase):
         load_definitions('training', self.ns)
         self.run = self.root / 'drive' / 'test_run'
 
-    def trainer(self, epoch=0):
-        trainer = self.ns['create_training'](*self.args, require_cuda=False)
+    def trainer(self, epoch=0, **kwargs):
+        trainer = self.ns['create_training'](*self.args, require_cuda=False, **kwargs)
         trainer.epoch = epoch
         trainer.loss = torch.tensor(1.)
         trainer.loss_items = trainer.tloss = torch.tensor([1., 2., 3.])
@@ -120,7 +134,13 @@ class TrainingCellTest(unittest.TestCase):
         self.assertEqual(trainer.overrides['optimizer'], 'AdamW')
         self.assertEqual(trainer.overrides['lr0'], 0.001)
         self.assertTrue(trainer.overrides['amp'])
-        self.assertEqual(trainer.overrides['patience'], 0)
+        self.assertEqual(trainer.overrides['patience'], 10)
+        self.assertEqual(trainer.overrides['cache'], 'disk')
+        self.assertFalse(trainer.overrides['single_cls'])
+        self.assertTrue(trainer.overrides['cos_lr'])
+        self.assertEqual(trainer.overrides['close_mosaic'], 10)
+        self.assertEqual(trainer.overrides['shear'], 0.0)
+        self.assertEqual(trainer.overrides['perspective'], 0.0)
         self.assertTrue(trainer.overrides['save'])
         self.assertFalse(trainer.overrides['resume'])
         self.commit(trainer)
@@ -134,6 +154,177 @@ class TrainingCellTest(unittest.TestCase):
         torch.testing.assert_close(moment, torch.tensor([1e-12]), rtol=0, atol=0)
         self.assertEqual(checkpoint['scaler'], {'scale': 512.})
         self.assertEqual(json.loads((self.run / 'latest.json').read_text())['completed_epochs'], 1)
+
+    def test_common_args_from_cell_reach_training_factory(self):
+        source = ''.join(next(cell for cell in NOTEBOOK['cells'] if cell.get('id') == 'training')['source'])
+        assignments = [node for node in ast.parse(source).body if isinstance(node, ast.Assign)
+                       and any(isinstance(target, ast.Name) and target.id in
+                               ('EPOCHS', 'IMGSZ', 'BATCH', 'WORKERS', 'RUN_NAME', 'common_args', 'TRAINING')
+                               for target in node.targets)]
+        calls = []
+        namespace = dict(DATA_YAML=self.args[0], PRETRAINED_PATH=self.args[1],
+                         DRIVE_RUNS_DIR=self.args[2], LOCAL_RUNS_DIR=self.args[3],
+                         create_training=lambda *args, **kwargs: calls.append((args, kwargs)))
+        exec(compile(ast.Module(body=assignments, type_ignores=[]), 'settings', 'exec'), namespace)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][1], dict(
+            epochs=300, imgsz=640, batch=32, workers=8, device=0, amp=True,
+            patience=10, cache='disk', single_cls=False, cos_lr=True,
+            close_mosaic=10, shear=0.0, perspective=0.0,
+        ))
+
+    def test_custom_common_args_are_saved_and_checked_on_resume(self):
+        options = dict(patience=7, cache=False, cos_lr=False, close_mosaic=4,
+                       shear=2.0, perspective=0.0001, amp=False, device='cpu')
+        trainer = self.trainer(**options)
+        stored = json.loads((self.run / 'run_config.json').read_text())['train_args']
+        for key, value in options.items():
+            self.assertEqual(trainer.overrides[key], value)
+            self.assertEqual(stored[key], value)
+        self.commit(trainer)
+        resumed = self.ns['create_training'](*self.args, require_cuda=False, **options)
+        self.assertTrue(resumed.overrides['resume'])
+        with self.assertRaisesRegex(RuntimeError, '別設定'):
+            self.ns['create_training'](*self.args, require_cuda=False, **{**options, 'patience': 8})
+
+    def test_single_cls_cannot_merge_person_and_head(self):
+        with self.assertRaisesRegex(ValueError, 'single_cls=False'):
+            self.ns['create_training'](*self.args, require_cuda=False, single_cls=True)
+        self.assertFalse(self.run.exists())
+
+    def test_invalid_early_stopping_and_mosaic_settings_are_rejected(self):
+        for options in ({'patience': -1}, {'patience': True},
+                        {'close_mosaic': -1}, {'close_mosaic': True}):
+            with self.subTest(options=options), self.assertRaises(ValueError):
+                self.ns['create_training'](*self.args, require_cuda=False, **options)
+        self.assertFalse(self.run.exists())
+
+    def test_early_stopping_state_survives_resume(self):
+        trainer = self.trainer(epoch=8)
+        trainer.stopper = SimpleNamespace(best_epoch=3, best_fitness=0.6, possible_stop=False)
+        self.commit(trainer)
+        resumed = self.ns['create_training'](*self.args, require_cuda=False)
+        resumed.model = torch.nn.Linear(1, 1)
+        resumed.callbacks['on_pretrain_routine_end'](resumed)
+        self.assertEqual(vars(resumed.stopper), vars(trainer.stopper))
+
+    def test_nonfinite_early_stopping_state_is_not_saved(self):
+        trainer = self.trainer()
+        trainer.stopper.best_fitness = float('nan')
+        with self.assertRaisesRegex(FloatingPointError, 'early_stopping.best_fitness'):
+            trainer.save_model()
+        self.assertFalse(trainer.last.exists())
+        self.assertFalse((self.run / 'latest.json').exists())
+
+    def test_early_stopped_run_does_not_restart_before_final_save(self):
+        trainer = self.trainer(epoch=12)
+        trainer.stopper = SimpleNamespace(best_epoch=3, best_fitness=0.6, possible_stop=True)
+        trainer.stop = True
+        self.commit(trainer)
+        self.assertFalse((self.run / 'final/completed.json').exists())
+        self.assertIsNone(self.ns['create_training'](*self.args, require_cuda=False))
+        self.assertTrue((self.run / 'final/completed.json').is_file())
+
+    def test_resume_restores_end2end_loss_schedule_for_old_checkpoints(self):
+        trainer = self.trainer(epoch=8)
+        self.commit(trainer)
+        resumed = self.ns['create_training'](*self.args, require_cuda=False)
+
+        class Loss:
+            total = 1.0
+            updates = 0
+            o2m = 0.8
+
+            def decay(self, epoch):
+                return max(1 - epoch / 19, 0) * 0.7 + 0.1
+
+        resumed.model = torch.nn.Linear(1, 1)
+        resumed.model.end2end = True
+        resumed.model.init_criterion = Loss
+        with patch.dict(self.ns, E2ELoss=Loss):
+            resumed.run_callbacks('on_pretrain_routine_end')
+        criterion = resumed.model.criterion
+        self.assertEqual(criterion.updates, 9)
+        self.assertAlmostEqual(criterion.o2m, criterion.decay(9))
+        self.assertAlmostEqual(criterion.o2o, 1 - criterion.o2m)
+        self.assertEqual(resumed.model.weight.item(), 100_000.)
+
+    def test_retention_keeps_two_successful_snapshots_and_best(self):
+        trainer = self.trainer()
+        self.commit(trainer)
+        best = trainer.best.read_bytes()
+        unrelated = self.run / 'epochs/epoch_000000'
+        unrelated.mkdir()
+        (unrelated / 'snapshot.json').write_text('{}')
+        for epoch in (1, 2, 3):
+            trainer.epoch = epoch
+            trainer.fitness = 0.3
+            self.commit(trainer)
+        self.assertEqual(sorted(p.name for p in (self.run / 'epochs').iterdir()),
+                         ['epoch_000000', 'epoch_000003', 'epoch_000004'])
+        self.assertEqual((self.run / 'epochs/epoch_000004/best.pt').read_bytes(), best)
+        self.assertTrue(self.ns['create_training'](*self.args, require_cuda=False).overrides['resume'])
+
+    def test_failed_commit_does_not_prune_previous_snapshots(self):
+        trainer = self.trainer()
+        self.commit(trainer)
+        trainer.epoch = 1
+        self.commit(trainer)
+        trainer.epoch = 2
+        trainer.save_model()
+        with patch.dict(self.ns, atomic_text=Mock(side_effect=IOError('marker failure'))):
+            with self.assertRaisesRegex(IOError, 'marker failure'):
+                trainer.run_callbacks('on_model_save')
+        self.assertTrue((self.run / 'epochs/epoch_000001/checkpoint.pt').is_file())
+        self.assertEqual(json.loads((self.run / 'latest.json').read_text())['completed_epochs'], 2)
+
+    def test_finalization_failure_can_be_retried_after_local_reset(self):
+        trainer = self.trainer(epoch=19)
+        self.commit(trainer)
+        original_copy = self.ns['copy_verified']
+
+        def fail_final(source, target):
+            if 'final' in target.parts:
+                raise IOError('final copy failure')
+            return original_copy(source, target)
+
+        with patch.dict(self.ns, copy_verified=fail_final):
+            with self.assertRaisesRegex(IOError, 'final copy failure'):
+                self.ns['create_training'](*self.args, require_cuda=False)
+        self.assertFalse((self.run / 'final/completed.json').exists())
+        (self.root / 'local').rename(self.root / 'previous_session')
+        self.assertIsNone(self.ns['create_training'](*self.args, require_cuda=False))
+        for name in ('best.pt', 'last.pt'):
+            checkpoint = torch.load(self.run / 'final/weights' / name,
+                                    map_location='cpu', weights_only=False)
+            self.assertIsNone(checkpoint['optimizer'])
+        self.assertTrue((self.run / 'final/results.png').is_file())
+        self.assertTrue((self.run / 'final/completed.json').is_file())
+        with patch.object(RecordingDetectionTrainer, '_setup_train', side_effect=AssertionError):
+            self.assertIsNone(self.ns['create_training'](*self.args, require_cuda=False))
+
+    def test_final_evaluation_failure_is_retryable_without_training(self):
+        trainer = self.trainer(epoch=19, plots=False)
+        self.commit(trainer)
+        with patch.object(self.ns['DtypePreservingCheckpointTrainer'], 'final_eval',
+                          side_effect=RuntimeError('evaluation failure')):
+            with self.assertRaisesRegex(RuntimeError, 'evaluation failure'):
+                self.ns['create_training'](*self.args, require_cuda=False, plots=False)
+        self.assertFalse((self.run / 'final/completed.json').exists())
+        with patch.object(RecordingDetectionTrainer, 'plot_metrics', side_effect=AssertionError):
+            self.assertIsNone(self.ns['create_training'](*self.args, require_cuda=False, plots=False))
+        self.assertTrue((self.run / 'final/completed.json').is_file())
+
+    def test_prune_failure_keeps_committed_checkpoint_usable(self):
+        trainer = self.trainer()
+        self.commit(trainer)
+        trainer.epoch = 1
+        self.commit(trainer)
+        trainer.epoch = 2
+        with patch.object(shutil, 'rmtree', side_effect=OSError('cleanup failure')):
+            self.commit(trainer)
+        self.assertEqual(json.loads((self.run / 'latest.json').read_text())['completed_epochs'], 3)
+        self.assertTrue(self.ns['create_training'](*self.args, require_cuda=False).overrides['resume'])
 
     def test_resume_restores_training_model_separately_from_ema(self):
         trainer = self.trainer()

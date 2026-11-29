@@ -4,7 +4,7 @@ CrowdHumanのvbox（人物の見えている範囲）とhbox（頭部）を使�
 
 [![Colabで開く](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/pj-hoakari/yolo_person_finetuning_colab/blob/main/yolo_person_finetuning.ipynb)
 
-GPU確認・Google Drive接続・2クラスのデータセット準備・事前学習モデル取得・学習・Driveへの自動保存・再開まで実装しています。セル1〜6を順番に実行してください。セル6の実行前にエポック数・画像サイズ・バッチサイズ・RUN_NAMEを設定してください。
+GPU確認・Google Drive接続・2クラスのデータセット準備・事前学習モデル取得・学習・Driveへの自動保存・再開まで実装しています。セル1〜6を順番に実行してください。セル6の実行前にエポック数・画像サイズ・バッチサイズ・RUN_NAMEと `common_args` を設定してください。
 
 データ準備では、Driveの `crowdhuman/raw/archives` の4個のZIPと `raw/annotations` のODGT注釈を使用し、`/content/crowdhuman_vbox_yolo_ignore_masked` に画像・YOLOラベル・`data.yaml`・集計JSONを作成します。元のtrain・val分割を維持します。既存のprepared tarは使用しません。注釈2ファイルと画像ZIP4個がDriveに無い場合は、セル3がHugging Faceのミラー（ミラー間で一致したサイズ・SHA-256で検証）から取得します。画像ZIPは合計約10.9GiBで、中断しても再実行で続きから取得します。注釈は公式のGoogle Driveも予備として使用します。Driveの空き容量が足りない場合は取得前に停止します。
 
@@ -14,7 +14,9 @@ GPU確認・Google Drive接続・2クラスのデータセット準備・事前�
 
 処理済みZIPはJPEGを再圧縮せず格納し、サイズ・SHA-256を記録したJSONの保存が終わってから再利用します。復元時にもサイズ・SHA-256を確認します。前処理設定・注釈の内容・元画像ZIPのサイズや更新時刻が変わると別のZIPを使用します。初回処理では原画像の控えをローカルの `.original_images` に保持しますが、処理済みZIPには含めません。Driveの元画像・ZIPは変更しません。前処理設定を変える場合は別の空の `OUTPUT_DIR` と新しいRUN_NAMEを使用してください。
 
-セル6は各エポック終了時に、学習モデル状態・EMA・オプティマイザーとAMP scaler（元のデータ型と値を維持）をDriveの `crowdhuman_vbox_ft/runs/<RUN_NAME>/epochs` に自動保存します。全ファイルのコピーとSHA-256確認後にだけ `latest.json` を更新し、再実行時はそのエポックの次から再開します。NaN/Inf検出や保存失敗時は停止して再開先を維持します。学習率・AMP・ウォームアップなどの設定は変更していません。既存の設定やデータと異なる場合は新しいRUN_NAMEを指定してください。正常終了時の成果物は `final` に保存します。旧形式のFP16チェックポイントで失われた精度は復元できません。
+セル6は各エポック終了時に、学習モデル状態・EMA・オプティマイザーとAMP scaler（元のデータ型と値を維持）をDriveの `crowdhuman_vbox_ft/runs/<RUN_NAME>/epochs` に自動保存します。全ファイルのコピーとSHA-256確認後にだけ `latest.json` を更新し、再実行時はそのエポックの次から再開します。YOLO26の損失の配分は保存済みエポック数から復元し、早期終了の最良値とエポックも引き継ぎます。早期終了済みの実験は再学習しません。新しい保存が確定した後、同じ実験の正常保存分を直近2回分に整理します。各保存分には過去のベスト重みと全エポックのCSVが含まれます。NaN/Inf検出や保存失敗時は停止して再開先を維持します。既存の設定やデータと異なる場合は新しいRUN_NAMEを指定してください。正常終了時の成果物は `final` に保存します。学習終了後、評価や最終保存の途中で中断した場合は、セル6の再実行で学習せずに評価と最終保存をやり直します。旧形式のFP16チェックポイントで失われた精度は復元できません。
+
+セル6の `common_args` は[参考ノートブック](https://github.com/KasumiMercury/yolo_person_finetuning_colab/blob/main/yolo_person_finetuning.ipynb)に合わせ、300エポック・画像サイズ640・バッチ32・workers=8・device=0・AMP有効を初期値にしています。`patience=10`、`cache="disk"`、`cos_lr=True`、`close_mosaic=10`、`shear=0.0`、`perspective=0.0` も指定します。ただし、人物・頭部の2クラスを維持するため `single_cls=False` とし、Trueへの変更はエラーにします。`data`・`project`・`name`・`exist_ok` は既存のデータ・保存先の設定から指定します。AdamW（初期学習率0.001）とウォームアップは維持します。学習時のdiskキャッシュはColabのローカルに作り、セル4のDrive上の処理済みZIPとは別に扱います。設定が変わるため、旧設定の実験とは別の新しいRUN_NAMEで開始してください。
 
 セル5はUltralytics `8.4.0` を導入し、`yolo26n.pt` をDriveの `crowdhuman_vbox_ft/weights` に保存します。保存済みの重みは再利用し、重みのハッシュと環境情報も記録します。
 
