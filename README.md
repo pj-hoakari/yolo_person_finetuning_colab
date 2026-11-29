@@ -6,9 +6,11 @@ CrowdHumanのvbox（人物の見えている範囲）とhbox（頭部）を使�
 
 GPU確認・Google Drive接続・2クラスのデータセット準備・事前学習モデル取得・学習・Driveへの自動保存・再開まで実装しています。セル1〜6を順番に実行してください。セル6の実行前にエポック数・画像サイズ・バッチサイズ・RUN_NAMEと `common_args` を設定してください。
 
-データ準備では、Driveの `crowdhuman/raw/archives` の4個のZIPと `raw/annotations` のODGT注釈を使用し、`/content/crowdhuman_vbox_yolo_ignore_masked` に画像・YOLOラベル・`data.yaml`・集計JSONを作成します。元のtrain・val分割を維持します。既存のprepared tarは使用しません。注釈2ファイルと画像ZIP4個がDriveに無い場合は、セル3がHugging Faceのミラー（ミラー間で一致したサイズ・SHA-256で検証）から取得します。画像ZIPは合計約10.9GiBで、中断しても再実行で続きから取得します。注釈は公式のGoogle Driveも予備として使用します。Driveの空き容量が足りない場合は取得前に停止します。
+データ準備では、Driveの `crowdhuman/raw/archives` の4個のZIPと `raw/annotations` のODGT注釈を使用し、`/content/crowdhuman_vbox_yolo_ignore_aware` に画像・YOLOラベル・ignore枠・`data.yaml`・集計JSONを作成します。元のtrain・val分割を維持します。既存のprepared tarは使用しません。注釈2ファイルと画像ZIP4個がDriveに無い場合は、セル3がHugging Faceのミラー（ミラー間で一致したサイズ・SHA-256で検証）から取得します。画像ZIPは合計約10.9GiBで、中断しても再実行で続きから取得します。注釈は公式のGoogle Driveも予備として使用します。Driveの空き容量が足りない場合は取得前に停止します。
 
 `tag=person` と無視指定を確認し、vboxをperson、hboxをheadとして変換します。枠を画像内に収め、無効な枠を除外します。ignore人物・tag=maskのfbox（無効ならvbox・hbox）、ignore頭部のhboxを塗りつぶし候補とし、有効な人物のvbox・頭部のhboxを保護して、重ならない画素だけをRGB `(114, 114, 114)` のグレーで塗ります。保護枠内のignore領域は画像に残ります。ラベルに採用する枠と保護する枠は同じ判定を使い、ignoreラベルは従来どおり除外します。塗りつぶしは損失を無効化する処理やCrowdHuman公式評価とは異なります。詳細はノートブックのセル4を参照してください。
+
+ignore枠は `ignore/train`・`ignore/val` のTXTにも保存し、ZIPへの保存と復元の対象にします。セル5で定義する専用Datasetが正解枠と同じ拡大縮小・反転・mosaicを適用し、モデルへの入力前に正解と分離します。学習ではignore領域内のアンカーの負例分類損失だけを除外し、正例の損失は残します。人物ignoreは人物・頭部の両方、頭部ignoreは頭部だけに適用します。評価では、正解とIoU 0.5以上で対応した検出を優先し、それ以外で同じ対象クラスのignore枠が検出枠の面積の半分を超えて覆う場合に集計から除外します。CrowdHuman公式評価との一致を保証するものではありません。
 
 セル4の塗りつぶし・ラベル変換は前処理設定ごとに初回だけ行い、処理済み画像・ラベル・設定・集計結果をDriveの `crowdhuman/prepared_ignore_masked/<設定のハッシュ>.zip` に自動保存します。同じ設定のローカルデータが完成していればそのまま使い、ランタイムをリセットした後はセル3〜4を実行すると処理済みZIPから復元します。同じ設定で完成したローカルデータは、再加工せずZIPに保存します。Driveには元データに加えて処理済みZIP分の空き容量が必要です。
 
@@ -16,7 +18,9 @@ GPU確認・Google Drive接続・2クラスのデータセット準備・事前�
 
 セル6は各エポック終了時に、学習モデル状態・EMA・オプティマイザーとAMP scaler（元のデータ型と値を維持）をDriveの `crowdhuman_vbox_ft/runs/<RUN_NAME>/epochs` に自動保存します。全ファイルのコピーとSHA-256確認後にだけ `latest.json` を更新し、再実行時はそのエポックの次から再開します。YOLO26の損失の配分は保存済みエポック数から復元し、早期終了の最良値とエポックも引き継ぎます。早期終了済みの実験は再学習しません。新しい保存が確定した後、同じ実験の正常保存分を直近2回分に整理します。各保存分には過去のベスト重みと全エポックのCSVが含まれます。NaN/Inf検出や保存失敗時は停止して再開先を維持します。既存の設定やデータと異なる場合は新しいRUN_NAMEを指定してください。正常終了時の成果物は `final` に保存します。学習終了後、評価や最終保存の途中で中断した場合は、セル6の再実行で学習せずに評価と最終保存をやり直します。旧形式のFP16チェックポイントで失われた精度は復元できません。
 
-セル6の `common_args` は[参考ノートブック](https://github.com/KasumiMercury/yolo_person_finetuning_colab/blob/main/yolo_person_finetuning.ipynb)に合わせ、300エポック・画像サイズ640・バッチ32・workers=8・device=0・AMP有効を初期値にしています。`patience=10`、`cache="disk"`、`cos_lr=True`、`close_mosaic=10`、`shear=0.0`、`perspective=0.0` も指定します。ただし、人物・頭部の2クラスを維持するため `single_cls=False` とし、Trueへの変更はエラーにします。`data`・`project`・`name`・`exist_ok` は既存のデータ・保存先の設定から指定します。AdamW（初期学習率0.001）とウォームアップは維持します。学習時のdiskキャッシュはColabのローカルに作り、セル4のDrive上の処理済みZIPとは別に扱います。設定が変わるため、旧設定の実験とは別の新しいRUN_NAMEで開始してください。
+セル6の `common_args` は[参考ノートブック](https://github.com/KasumiMercury/yolo_person_finetuning_colab/blob/main/yolo_person_finetuning.ipynb)に合わせ、300エポック・画像サイズ640・バッチ32・workers=8・device=0・AMP有効を初期値にしています。`patience=10`、`cache="disk"`、`cos_lr=True`、`close_mosaic=10`、`shear=0.0`、`perspective=0.0` も指定します。ただし、人物・頭部の2クラスを維持するため `single_cls=False` とし、Trueへの変更はエラーにします。`data`・`project`・`name`・`exist_ok` は既存のデータ・保存先の設定から指定します。AdamWの初期学習率は0.001とし、`warmup_bias_lr=0.0` を明示して全パラメーター群を0からウォームアップします。学習時のdiskキャッシュはColabのローカルに作り、セル4のDrive上の処理済みZIPとは別に扱います。
+
+2クラス化ではCOCOモデルの分類側の中間層と人物の出力行を引き継ぎ、頭部の出力行だけを新規に初期化します。`best.pt` と早期終了は人物単独のAP50–95で選び、人物・頭部それぞれのAP50–95をCSVにも記録します。ログZIPのbestも人物の列を優先します。学習・評価ともに検出ヘッド内部の上限を1000件にそろえます。旧設定とはモデル構造・前処理・評価条件が異なるため、セル3〜6を再実行してください。初期値は新しい `OUTPUT_DIR=/content/crowdhuman_vbox_yolo_ignore_aware` と `RUN_NAME=yolo26n_person_head_v3` です。旧データや旧runは上書きせず、旧runの途中保存からの継続は拒否します。旧設定で低下した精度の回復は保証できません。
 
 セル5はUltralytics `8.4.0` を導入し、`yolo26n.pt` をDriveの `crowdhuman_vbox_ft/weights` に保存します。保存済みの重みは再利用し、重みのハッシュと環境情報も記録します。
 
@@ -28,6 +32,8 @@ GPU確認・Google Drive接続・2クラスのデータセット準備・事前�
 
 セル8の初期設定は、学習中のモデル選択にも使用した既存valの再評価です。独立したテストには、未使用の画像とYOLO形式の正解ラベルを用意し、`EVAL_DATA_YAML` と `EVAL_SPLIT = "test"` を指定してください。各画像に同名のラベルTXTが必要で、物体がないと確認した画像は空のTXTを用意します。YAMLの分割指定は画像フォルダに対応します。画像一覧TXTやフォルダのリストには対応しません。再接続後はセル2〜5を順に実行し、`EVAL_RUN_DIR` をDriveの実験フォルダに指定してください。セル6の再実行は不要です。結果はリセット前に保存してください。
 
-評価時のEMAモデルのFP16変換によるBatchNorm統計のオーバーフローを避けるため、評価にはFP32を使用します。保存時は再開用・最終推論用ともに型変換せず、元のデータ型と値を維持します。学習中のAMP・学習率・ウォームアップ設定は維持します。旧版で既にInfになったEMAは復元できないため、更新したセル6でTrainerを作り直し、正常な保存分または1エポック目から開始してください。
+評価時のEMAモデルのFP16変換によるBatchNorm統計のオーバーフローを避けるため、評価にはFP32を使用します。保存時は再開用・最終推論用ともに型変換せず、元のデータ型と値を維持します。学習中のAMPは維持し、ウォームアップの開始学習率は0に修正しています。旧版で既にInfになったEMAは復元できないため、新しいRUN_NAMEで事前学習重みから開始してください。
 
-有効枠を保護しない旧版のグレー・黒塗りデータから切り替える場合は、セル4を再実行してください。修正版の処理済みZIPがあれば復元し、なければ原画像の控えまたは元画像ZIPから一度だけ再生成して、別の設定ハッシュで保存します。旧版のZIPは修正版として再利用しません。以降は修正版のZIPを再利用します。学習には新しいRUN_NAMEを使用してください。
+ignore枠のTXTがない旧データは、新形式のデータとして再利用しません。セル3で新しい空のOUTPUT_DIRを指定し、セル4で元画像ZIPから作り直してください。対応する新形式の処理済みZIPがあれば復元します。学習には新しいRUN_NAMEを使用してください。
+
+検証には `python tests/verify_ignore_masking.py`、`python tests/verify_training_cell.py`、`python tests/verify_evaluation_cell.py` を使用します。Ultralytics 8.4.0を導入した環境では `python tests/verify_crowdhuman_training.py` で、合成画像を使った実モデルの学習・保存・再開・最終評価も確認できます。実データでの精度改善を測定するテストではありません。

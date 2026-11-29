@@ -142,6 +142,7 @@ class EvaluationCellTest(unittest.TestCase):
         self.ns["DetectionValidator"] = Mock(return_value=Mock(
             seen=seen, metrics=metrics, save_dir=result_dir,
         ))
+        self.ns["CrowdHumanValidator"] = self.ns["DetectionValidator"]
         return model, result_dir
 
     def evaluate(self, baseline=False):
@@ -214,6 +215,14 @@ class EvaluationCellTest(unittest.TestCase):
         metrics.nt_per_class = [0, 1]
         with self.assertRaisesRegex(ValueError, "人物の正解枠が0件"):
             self.ns["person_comparison_row"](metrics)
+
+    def test_person_comparison_reports_zero_when_no_person_ap_is_available(self):
+        self.mock_model()
+        metrics = self.ns["CrowdHumanValidator"].return_value.metrics
+        metrics.box.ap_class_index = [1]
+        row = self.ns["person_comparison_row"](metrics)
+        self.assertEqual([row[key] for key in ('precision', 'recall', 'AP50', 'AP50-95')], [0.] * 4)
+        self.ns['smooth'].assert_not_called()
 
     def test_comparison_saves_values_and_differences(self):
         _, fine_dir = self.mock_model()

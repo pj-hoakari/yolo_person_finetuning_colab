@@ -87,6 +87,7 @@ class TrainingCellTest(unittest.TestCase):
         (data / 'data.yaml').write_text('names: {0: person, 1: head}\n')
         for name in ('.build_config.json', 'preparation_report.json'):
             (data / name).write_text('{}')
+        (data / '.build_config.json').write_text('{"ignore_loss":"class_specific_v1"}')
         pretrained = self.root / 'initial.pt'
         pretrained.write_bytes(b'pretrained placeholder')
         self.args = (data / 'data.yaml', pretrained, self.root / 'drive', self.root / 'local',
@@ -133,6 +134,8 @@ class TrainingCellTest(unittest.TestCase):
         trainer = self.trainer()
         self.assertEqual(trainer.overrides['optimizer'], 'AdamW')
         self.assertEqual(trainer.overrides['lr0'], 0.001)
+        self.assertEqual(trainer.overrides['warmup_bias_lr'], 0.0)
+        self.assertEqual(trainer.overrides['max_det'], 1000)
         self.assertTrue(trainer.overrides['amp'])
         self.assertEqual(trainer.overrides['patience'], 10)
         self.assertEqual(trainer.overrides['cache'], 'disk')
@@ -192,6 +195,12 @@ class TrainingCellTest(unittest.TestCase):
             self.ns['create_training'](*self.args, require_cuda=False, single_cls=True)
         self.assertFalse(self.run.exists())
 
+    def test_old_dataset_without_ignore_metadata_is_rejected(self):
+        (self.args[0].parent / '.build_config.json').write_text('{}')
+        with self.assertRaisesRegex(ValueError, 'ignore枠'):
+            self.ns['create_training'](*self.args, require_cuda=False)
+        self.assertFalse(self.run.exists())
+
     def test_invalid_early_stopping_and_mosaic_settings_are_rejected(self):
         for options in ({'patience': -1}, {'patience': True},
                         {'close_mosaic': -1}, {'close_mosaic': True}):
@@ -235,13 +244,16 @@ class TrainingCellTest(unittest.TestCase):
             updates = 0
             o2m = 0.8
 
+            def __init__(self, *args, **kwargs):
+                pass
+
             def decay(self, epoch):
                 return max(1 - epoch / 19, 0) * 0.7 + 0.1
 
         resumed.model = torch.nn.Linear(1, 1)
         resumed.model.end2end = True
         resumed.model.init_criterion = Loss
-        with patch.dict(self.ns, E2ELoss=Loss):
+        with patch.dict(self.ns, E2ELoss=Loss, CrowdHumanDetectionLoss=object):
             resumed.run_callbacks('on_pretrain_routine_end')
         criterion = resumed.model.criterion
         self.assertEqual(criterion.updates, 9)
@@ -585,6 +597,22 @@ class TrainingCellTest(unittest.TestCase):
             summary = json.loads(zipped.read(next(name for name in zipped.namelist() if name.startswith('summary_'))))
             self.assertEqual(summary['total_epochs_run'], 2)
             self.assertEqual(summary['best_epoch'], 1)
+
+    def test_archive_selects_person_best_even_when_mean_ap_falls(self):
+        logs = self.root / 'person_logs'
+        logs.mkdir()
+        (logs / 'args.yaml').write_text('epochs: 2\n')
+        (logs / 'results.csv').write_text(
+            'epoch,metrics/mAP50-95(B),metrics/person_AP50-95\n1,0.7,0.4\n2,0.5,0.8\n')
+        ns = dict(Path=Path, datetime=datetime, timezone=timezone, timedelta=timedelta,
+                  csv=csv, json=json, math=math, shutil=shutil, tempfile=tempfile, yaml=yaml)
+        load_definitions('download-results', ns)
+        archive = ns['archive_training_results'](logs)
+        self.addCleanup(shutil.rmtree, archive.parent)
+        with zipfile.ZipFile(archive) as zipped:
+            summary = json.loads(zipped.read(next(name for name in zipped.namelist() if name.startswith('summary_'))))
+        self.assertEqual(summary['best_epoch'], 2)
+        self.assertEqual(summary['best_metric_column'], 'metrics/person_AP50-95')
 
 
 if __name__ == '__main__':

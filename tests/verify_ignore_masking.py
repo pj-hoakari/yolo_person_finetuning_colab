@@ -39,6 +39,8 @@ class IgnoreMaskTest(unittest.TestCase):
         lines, _ = self.ns['labels_for_record'](record, 64, 64)
         self.assertEqual(len(lines), 1)
         self.assertTrue(lines[0].startswith('0 '))
+        ignored = self.ns['ignore_lines_for_record'](record, 64, 64)
+        self.assertEqual(ignored, ['3 0.2500000000 0.0625000000 0.2500000000 0.1250000000'])
 
     def test_person_mask_tag_and_invalid_boxes(self):
         record = {'gtboxes': [
@@ -158,6 +160,8 @@ class IgnoreMaskTest(unittest.TestCase):
                 self.assertEqual(image.getpixel((56, 56)), (200, 200, 200))
             self.assertEqual((output / '.original_images' / split / f'{split}_masked.jpg').read_bytes(), original)
             lines = (output / 'labels' / split / f'{split}_masked.txt').read_text().splitlines()
+            ignored = (output / 'ignore' / split / f'{split}_masked.txt').read_text().splitlines()
+            self.assertEqual([line.split()[0] for line in ignored], ['2', '3'])
             self.assertEqual([line.split()[0] for line in lines], ['0', '1', '0'])
         self.assertEqual((output / 'images/train/train_plain.jpg').read_bytes(), original)
         report = json.loads((output / 'preparation_report.json').read_text())
@@ -173,7 +177,7 @@ class IgnoreMaskTest(unittest.TestCase):
         data, _ = self.dataset()
         output = self.root / 'prepared'
         self.ns['prepare_dataset'](data, output)
-        expected = {str(p.relative_to(output)): p.read_bytes() for kind in ('images', 'labels')
+        expected = {str(p.relative_to(output)): p.read_bytes() for kind in ('images', 'labels', 'ignore')
                     for p in (output / kind).rglob('*') if p.is_file()}
         cache_zip, = (data / 'prepared_ignore_masked').glob('*.zip')
         with zipfile.ZipFile(cache_zip) as archive:
@@ -183,7 +187,7 @@ class IgnoreMaskTest(unittest.TestCase):
                         prepare_image=unittest.mock.Mock(side_effect=AssertionError('再加工しました')),
                         labels_for_record=unittest.mock.Mock(side_effect=AssertionError('再変換しました'))):
             yaml_path = self.ns['prepare_dataset'](data, restored)
-        actual = {str(p.relative_to(restored)): p.read_bytes() for kind in ('images', 'labels')
+        actual = {str(p.relative_to(restored)): p.read_bytes() for kind in ('images', 'labels', 'ignore')
                   for p in (restored / kind).rglob('*') if p.is_file()}
         self.assertEqual(expected, actual)
         self.assertIn(str(restored.resolve()), yaml_path.read_text())
