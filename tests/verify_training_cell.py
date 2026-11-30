@@ -195,6 +195,73 @@ class TrainingCellTest(unittest.TestCase):
             self.ns['create_training'](*self.args, require_cuda=False, single_cls=True)
         self.assertFalse(self.run.exists())
 
+    def test_config_mismatch_reports_saved_and_current_values(self):
+        self.ns['create_training'](*self.args, require_cuda=False)
+        changed = list(self.args)
+        changed[7] = 16
+        with self.assertRaises(RuntimeError) as error:
+            self.ns['create_training'](*changed, require_cuda=False)
+        message = str(error.exception)
+        self.assertIn('train_args.batch: 保存済み=8 / 今回=16', message)
+        self.assertIn(str(self.run / 'run_config.json'), message)
+        self.assertIn('続きから再開', message)
+
+    def test_dataset_mismatch_is_identified(self):
+        self.ns['create_training'](*self.args, require_cuda=False)
+        dataset_config = self.args[0].parent / '.build_config.json'
+        dataset_config.write_text('{"ignore_loss":"class_specific_v1", "schema":2}')
+        with self.assertRaisesRegex(RuntimeError, 'dataset_config_sha256: 保存済み='):
+            self.ns['create_training'](*self.args, require_cuda=False)
+
+    def test_unmanaged_directory_reports_missing_marker_without_changing_files(self):
+        for root, marker in ((self.run, 'run_config.json'),
+                             (self.args[3] / self.args[4], '.run_config.json')):
+            with self.subTest(root=root):
+                root.mkdir(parents=True, exist_ok=True)
+                existing = root / 'best.pt'
+                existing.write_bytes(b'existing weights')
+                with self.assertRaises(RuntimeError) as error:
+                    self.ns['create_training'](*self.args, require_cuda=False)
+                self.assertIn('管理ファイルがありません', str(error.exception))
+                self.assertIn(str(root / marker), str(error.exception))
+                self.assertEqual(existing.read_bytes(), b'existing weights')
+                self.assertFalse((self.run / 'run_config.json').exists())
+                self.assertFalse((root / marker).exists())
+                existing.unlink()
+
+    def test_local_config_mismatch_keeps_both_markers_unchanged(self):
+        self.ns['create_training'](*self.args, require_cuda=False)
+        drive_marker = self.run / 'run_config.json'
+        local_marker = self.args[3] / self.args[4] / '.run_config.json'
+        drive_marker.write_text(json.dumps(json.loads(drive_marker.read_text())))
+        config = json.loads(local_marker.read_text())
+        config['train_args']['batch'] = 4
+        local_marker.write_text(json.dumps(config))
+        before = [path.read_bytes() for path in (drive_marker, local_marker)]
+        with self.assertRaisesRegex(RuntimeError, 'train_args.batch: 保存済み=4 / 今回=8'):
+            self.ns['create_training'](*self.args, require_cuda=False)
+        self.assertEqual([path.read_bytes() for path in (drive_marker, local_marker)], before)
+
+    def test_removed_config_keys_are_reported(self):
+        self.ns['create_training'](*self.args, require_cuda=False)
+        marker = self.run / 'run_config.json'
+        config = json.loads(marker.read_text())
+        config['legacy_option'] = True
+        marker.write_text(json.dumps(config))
+        with self.assertRaisesRegex(RuntimeError, 'legacy_option: 保存済み=True / 今回=None'):
+            self.ns['create_training'](*self.args, require_cuda=False)
+
+    def test_invalid_config_shape_is_rejected_without_overwriting(self):
+        self.ns['create_training'](*self.args, require_cuda=False)
+        marker = self.run / 'run_config.json'
+        for config in ([], None, {'train_args': None}):
+            with self.subTest(config=config):
+                text = json.dumps(config)
+                marker.write_text(text)
+                with self.assertRaisesRegex(RuntimeError, '管理ファイルの形式が不正'):
+                    self.ns['create_training'](*self.args, require_cuda=False)
+                self.assertEqual(marker.read_text(), text)
+
     def test_old_dataset_without_ignore_metadata_is_rejected(self):
         (self.args[0].parent / '.build_config.json').write_text('{}')
         with self.assertRaisesRegex(ValueError, 'ignore枠'):
