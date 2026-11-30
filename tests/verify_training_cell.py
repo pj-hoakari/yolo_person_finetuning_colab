@@ -138,7 +138,7 @@ class TrainingCellTest(unittest.TestCase):
         self.assertEqual(trainer.overrides['max_det'], 1000)
         self.assertTrue(trainer.overrides['amp'])
         self.assertEqual(trainer.overrides['patience'], 10)
-        self.assertEqual(trainer.overrides['cache'], 'disk')
+        self.assertFalse(trainer.overrides['cache'])
         self.assertFalse(trainer.overrides['single_cls'])
         self.assertTrue(trainer.overrides['cos_lr'])
         self.assertEqual(trainer.overrides['close_mosaic'], 10)
@@ -172,12 +172,12 @@ class TrainingCellTest(unittest.TestCase):
         self.assertEqual(len(calls), 1)
         self.assertEqual(calls[0][1], dict(
             epochs=300, imgsz=640, batch=32, workers=8, device=0, amp=True,
-            patience=10, cache='disk', single_cls=False, cos_lr=True,
+            patience=10, single_cls=False, cos_lr=True,
             close_mosaic=10, shear=0.0, perspective=0.0,
         ))
 
     def test_custom_common_args_are_saved_and_checked_on_resume(self):
-        options = dict(patience=7, cache=False, cos_lr=False, close_mosaic=4,
+        options = dict(patience=7, cos_lr=False, close_mosaic=4,
                        shear=2.0, perspective=0.0001, amp=False, device='cpu')
         trainer = self.trainer(**options)
         stored = json.loads((self.run / 'run_config.json').read_text())['train_args']
@@ -189,6 +189,88 @@ class TrainingCellTest(unittest.TestCase):
         self.assertTrue(resumed.overrides['resume'])
         with self.assertRaisesRegex(RuntimeError, '別設定'):
             self.ns['create_training'](*self.args, require_cuda=False, **{**options, 'patience': 8})
+
+    def test_image_cache_is_disabled_and_only_matching_npy_files_are_removed(self):
+        preserved = []
+        caches = []
+        for split in ('train', 'val'):
+            images = self.args[0].parent / 'images' / split
+            images.mkdir(parents=True)
+            for name in ('sample.jpg', 'sample.npy', 'unrelated.npy'):
+                path = images / name
+                path.write_bytes(name.encode())
+                if name == 'sample.npy':
+                    caches.append(path)
+                else:
+                    preserved.append(path)
+            labels = self.args[0].parent / 'labels' / split
+            labels.mkdir(parents=True)
+            label = labels / 'sample.txt'
+            label.write_text('0 .5 .5 .2 .2\n')
+            preserved.append(label)
+        before = {path: path.read_bytes() for path in preserved}
+        trainer = self.ns['create_training'](*self.args, require_cuda=False)
+        self.assertFalse(trainer.overrides['cache'])
+        self.assertFalse(trainer.args.cache)
+        self.assertTrue(all(not path.exists() for path in caches))
+        self.assertEqual({path: path.read_bytes() for path in preserved}, before)
+        self.assertFalse(json.loads((self.run / 'run_config.json').read_text())['train_args']['cache'])
+
+    def test_old_cache_setting_does_not_change_run_identity(self):
+        self.ns['create_training'](*self.args, require_cuda=False)
+        markers = [self.run / 'run_config.json', self.args[3] / self.args[4] / '.run_config.json']
+        for marker in markers:
+            config = json.loads(marker.read_text())
+            config['train_args']['cache'] = 'disk'
+            marker.write_text(json.dumps(config))
+        trainer = self.ns['create_training'](*self.args, require_cuda=False)
+        self.assertFalse(trainer.overrides['cache'])
+        self.assertFalse(trainer.args.cache)
+        for marker in markers:
+            self.assertEqual(json.loads(marker.read_text()), config)
+
+    def test_old_cache_checkpoint_resumes_and_keeps_snapshot_hashes(self):
+        trainer = self.trainer()
+        trainer.args.cache = 'disk'
+        self.commit(trainer)
+        for marker in (self.run / 'run_config.json',
+                       self.args[3] / self.args[4] / '.run_config.json'):
+            config = json.loads(marker.read_text())
+            config['train_args']['cache'] = 'disk'
+            marker.write_text(json.dumps(config))
+        digest = hashlib.sha256(json.dumps(config, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+        metadata_paths = [self.run / 'latest.json', self.run / 'epochs/epoch_000001/snapshot.json']
+        for path in metadata_paths:
+            metadata = json.loads(path.read_text())
+            metadata['config_sha256'] = digest
+            path.write_text(json.dumps(metadata))
+        before = [path.read_bytes() for path in metadata_paths]
+        resumed = self.ns['create_training'](*self.args, require_cuda=False)
+        self.assertTrue(resumed.overrides['resume'])
+        self.assertFalse(resumed.overrides['cache'])
+        self.assertFalse(resumed.args.cache)
+        self.assertEqual([path.read_bytes() for path in metadata_paths], before)
+        trainer.epoch = 1
+        trainer.args.cache = False
+        trainer.save_model()
+        resumed.callbacks['on_model_save'](trainer)
+        self.assertEqual(json.loads((self.run / 'latest.json').read_text())['config_sha256'], digest)
+        self.assertTrue(self.ns['create_training'](*self.args, require_cuda=False).overrides['resume'])
+
+    def test_legacy_cache_does_not_hide_other_setting_changes_or_delete_files(self):
+        self.ns['create_training'](*self.args, require_cuda=False)
+        marker = self.run / 'run_config.json'
+        config = json.loads(marker.read_text())
+        config['train_args'].update(cache='disk', batch=4)
+        marker.write_text(json.dumps(config))
+        images = self.args[0].parent / 'images/train'
+        images.mkdir(parents=True)
+        (images / 'sample.jpg').write_bytes(b'image')
+        cache = images / 'sample.npy'
+        cache.write_bytes(b'cache')
+        with self.assertRaisesRegex(RuntimeError, 'train_args.batch: 保存済み=4 / 今回=8'):
+            self.ns['create_training'](*self.args, require_cuda=False)
+        self.assertEqual(cache.read_bytes(), b'cache')
 
     def test_single_cls_cannot_merge_person_and_head(self):
         with self.assertRaisesRegex(ValueError, 'single_cls=False'):

@@ -193,7 +193,7 @@ class CrowdHumanTrainingTest(unittest.TestCase):
             trainer = SUPPORT.create_training(
                 self.root / 'data.yaml', initial, self.root / 'drive', self.root / 'local',
                 'smoke', 1, 64, 2, 0, device='cpu', amp=False, plots=True,
-                cache=False, close_mosaic=0, require_cuda=False,
+                close_mosaic=0, require_cuda=False,
             )
             trainer.train()
             validator = SUPPORT.CrowdHumanValidator(args=dict(
@@ -218,7 +218,7 @@ class CrowdHumanTrainingTest(unittest.TestCase):
             return SUPPORT.create_training(
                 self.root / 'data.yaml', initial, self.root / 'drive', self.root / 'local',
                 'resume', 2, 64, 2, 0, device='cpu', amp=False, plots=False,
-                cache=False, close_mosaic=0, require_cuda=False,
+                close_mosaic=0, require_cuda=False,
             )
 
         def interrupt(trainer):
