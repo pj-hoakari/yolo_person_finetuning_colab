@@ -20,11 +20,11 @@ ignore枠は `ignore/train`・`ignore/val` のTXTにも保存し、ZIPへの保�
 
 セル6で「別設定の保存先です」と出る場合は、表示される不一致項目の「保存済み」と「今回」を確認してください。ファイル名や `RUN_NAME` が同じでも、エポック数・バッチサイズなどの学習設定、データの設定・YAML、事前学習重みが異なると再開できません。`dataset_config_sha256`・`data_yaml_sha256`・`pretrained_sha256` は、それぞれデータの設定・YAML・事前学習重みのハッシュです。続きから再開する場合は前回の設定とファイルを使用し、設定を変えて新規学習する場合は新しい `RUN_NAME` を指定してください。「管理ファイルがありません」と出る場合は、そのフォルダをこのセルの再開先として確認できません。既存の重みや管理ファイルを削除せず、新規学習には別の `RUN_NAME` を使用してください。
 
-セル6の `common_args` は[参考ノートブック](https://github.com/KasumiMercury/yolo_person_finetuning_colab/blob/main/yolo_person_finetuning.ipynb)を参考に、50エポック・画像サイズ640・バッチ32・workers=8・device=0・AMP有効を初期値にしています。`mosaic=0.5`、`patience=10`、`cos_lr=True`、`close_mosaic=10`、`shear=0.0`、`perspective=0.0` も指定します。mosaicの適用確率は50%で、最後の10エポックは無効にします。ただし、人物・頭部の2クラスを維持するため `single_cls=False` とし、Trueへの変更はエラーにします。`data`・`project`・`name`・`exist_ok` は既存のデータ・保存先の設定から指定します。AdamWの初期学習率は0.001とし、`warmup_bias_lr=0.0` を明示して全パラメーター群を0からウォームアップします。
+セル6の `common_args` は[参考ノートブック](https://github.com/KasumiMercury/yolo_person_finetuning_colab/blob/main/yolo_person_finetuning.ipynb)を参考に、300エポック・画像サイズ640・バッチ32・workers=8・device=0・AMP有効を初期値にしています。分類損失の重みは `cls=0.75` に設定し、`mosaic=0.5`、`patience=10`、`cos_lr=True`、`close_mosaic=10`、`shear=0.0`、`perspective=0.0` も指定します。mosaicの適用確率は50%で、最後の10エポックは無効にします。ただし、人物・頭部の2クラスを維持するため `single_cls=False` とし、Trueへの変更はエラーにします。`data`・`project`・`name`・`exist_ok` は既存のデータ・保存先の設定から指定します。AdamWの初期学習率は0.001とし、`warmup_bias_lr=0.0` を明示して全パラメーター群を0からウォームアップします。
 
 画像キャッシュは `cache=False` に固定し、セル4の処理済みJPEGとラベルを使って学習します。セル6の設定確認後、ローカルの `images/train`・`images/val` にあるJPEGと同名の `.npy` を削除し、新しい `.npy` は作成しません。画像・ラベルやセル4のDrive上の処理済みZIPは変更しません。旧保存分もキャッシュ以外の設定が同じなら、同じ `RUN_NAME` でキャッシュを無効にして再開できます。再開先の検証に使う保存済み設定とハッシュは維持し、実際の実行設定は `args.yaml` とチェックポイントに記録します。
 
-2クラス化ではCOCOモデルの分類側の中間層と人物の出力行を引き継ぎ、頭部の出力行だけを新規に初期化します。`best.pt` と早期終了は人物単独のAP50–95で選び、人物・頭部それぞれのAP50–95をCSVにも記録します。ログZIPのbestも人物の列を優先します。学習・評価ともに検出ヘッド内部の上限を1000件にそろえます。旧設定とはモデル構造・前処理・評価条件が異なるため、セル3〜6を再実行してください。初期値は新しい `OUTPUT_DIR=/content/crowdhuman_vbox_yolo_ignore_aware` と `RUN_NAME=yolo26n_person_head_v3` です。旧データや旧runは上書きせず、旧runの途中保存からの継続は拒否します。旧設定で低下した精度の回復は保証できません。
+2クラス化ではCOCOモデルの分類側の中間層と人物の出力行を引き継ぎ、頭部の出力行だけを新規に初期化します。`best.pt` と早期終了は人物単独のAP50–95で選び、人物・頭部それぞれのAP50–95をCSVにも記録します。ログZIPのbestも人物の列を優先します。学習・評価ともに検出ヘッド内部の上限を1000件にそろえます。旧設定とはモデル構造・前処理・評価条件が異なるため、セル3〜6を再実行してください。初期値は新しい `OUTPUT_DIR=/content/crowdhuman_vbox_yolo_ignore_aware` と `RUN_NAME=yolo26n_person_head_v11` です。旧データや旧runは上書きせず、旧runの途中保存からの継続は拒否します。旧設定で低下した精度の回復は保証できません。
 
 セル5はUltralytics `8.4.0` を導入し、`yolo26n.pt` をDriveの `crowdhuman_vbox_ft/weights` に保存します。保存済みの重みは再利用し、重みのハッシュと環境情報も記録します。
 
