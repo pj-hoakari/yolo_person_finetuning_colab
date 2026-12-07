@@ -4,18 +4,28 @@ PyTorchとPyYAMLのある環境で python tests/verify_training_cell.py を実�
 Trainerは代替クラスを使用し、実モデルの学習・推論は実行しません。
 """
 import ast
+from contextlib import redirect_stdout
 from copy import deepcopy
 import csv
 from datetime import datetime, timezone, timedelta
 import hashlib
+import io
 import json
 import math
+import os
 from pathlib import Path
+import platform
 import shutil
+import subprocess
+import sys
 import tempfile
 from types import SimpleNamespace
+import time
+import traceback
 import unittest
 from unittest.mock import Mock, patch
+import urllib.parse
+import urllib.request
 import zipfile
 
 import torch
@@ -94,6 +104,8 @@ class TrainingCellTest(unittest.TestCase):
                      'test_run', 20, 640, 8, 2)
         self.ns = dict(torch=torch, yaml=yaml, Path=Path, hashlib=hashlib, json=json,
                        math=math, shutil=shutil, deepcopy=deepcopy, datetime=datetime,
+                       timezone=timezone, os=os, platform=platform, subprocess=subprocess,
+                       sys=sys, time=time, traceback=traceback, urllib=urllib,
                        sha256_file=sha256_file, atomic_text=atomic_text,
                        unwrap_model=lambda model: model,
                        ultralytics=SimpleNamespace(__version__='8.4.0'),
@@ -168,17 +180,39 @@ class TrainingCellTest(unittest.TestCase):
                                ('EPOCHS', 'IMGSZ', 'BATCH', 'WORKERS', 'RUN_NAME', 'common_args', 'TRAINING')
                                for target in node.targets)]
         calls = []
+
+        def run_training_notified(create, notifier, **kwargs):
+            return create()
+
         namespace = dict(DATA_YAML=self.args[0], PRETRAINED_PATH=self.args[1],
                          DRIVE_RUNS_DIR=self.args[2], LOCAL_RUNS_DIR=self.args[3],
-                         create_training=lambda *args, **kwargs: calls.append((args, kwargs)))
+                         RUN_DIR=self.args[2] / 'test_run', RUN_METADATA={},
+                         create_training=lambda *args, **kwargs: calls.append((args, kwargs)),
+                         run_training_notified=run_training_notified,
+                         NOTIFIER=SimpleNamespace(complete=lambda trainer: None))
         exec(compile(ast.Module(body=assignments, type_ignores=[]), 'settings', 'exec'), namespace)
         self.assertEqual(len(calls), 1)
         self.assertEqual(calls[0][0][-1], 'yolo26n_person_head_v13')
-        self.assertEqual(calls[0][1], dict(
+        options = dict(calls[0][1])
+        self.assertTrue(callable(options.pop('on_final_saved')))
+        self.assertEqual(options, dict(
             epochs=100, imgsz=640, batch=32, workers=8, device=0, amp=True,
             patience=10, single_cls=False, cos_lr=True,
             cls=0.75, mosaic=0.5, scale=0.3, close_mosaic=10, shear=0.0, perspective=0.0,
         ))
+
+    def test_notification_settings_do_not_embed_a_webhook_or_commit(self):
+        source = ''.join(next(cell for cell in NOTEBOOK['cells'] if cell.get('id') == 'training')['source'])
+        constants = {node.targets[0].id: ast.literal_eval(node.value)
+                     for node in ast.parse(source).body
+                     if isinstance(node, ast.Assign) and len(node.targets) == 1
+                     and isinstance(node.targets[0], ast.Name)
+                     and isinstance(node.value, ast.Constant)}
+        self.assertIs(constants['DISCORD_NOTIFY'], True)
+        self.assertEqual(constants['DISCORD_WEBHOOK_SECRET'], 'DISCORD_WEBHOOK_URL')
+        self.assertEqual(constants['SOURCE_REPO'], 'pj-hoakari/yolo_person_finetuning_colab')
+        self.assertEqual(constants['SOURCE_NOTEBOOK'], 'yolo_person_finetuning.ipynb')
+        self.assertEqual(constants['SOURCE_COMMIT'], '')
 
     def test_custom_common_args_are_saved_and_checked_on_resume(self):
         options = dict(patience=7, cos_lr=False, cls=0.6, mosaic=0.25, scale=0.2, close_mosaic=4,
@@ -726,6 +760,30 @@ class TrainingCellTest(unittest.TestCase):
         self.assertTrue((self.run / 'final/results.csv').is_file())
         self.assertEqual(json.loads((self.run / 'final/completed.json').read_text())['completed_epochs'], 2)
 
+    def test_final_save_calls_completion_hook_after_writing_artifacts(self):
+        calls = []
+
+        def on_final_saved(trainer):
+            self.assertTrue((self.run / 'final/completed.json').is_file())
+            calls.append(trainer)
+
+        trainer = self.trainer(on_final_saved=on_final_saved)
+        self.commit(trainer)
+        trainer.callbacks['on_train_end'](trainer)
+        self.assertEqual(calls, [trainer])
+
+    def test_finalization_retry_calls_completion_hook(self):
+        calls = []
+        trainer = self.trainer(epoch=12)
+        trainer.stop = True
+        self.commit(trainer)
+        self.assertEqual(calls, [])
+        self.assertIsNone(self.ns['create_training'](
+            *self.args, require_cuda=False, on_final_saved=calls.append))
+        self.assertEqual(len(calls), 1)
+        self.assertIsNot(calls[0], trainer)
+        self.assertEqual(calls[0].epoch, 12)
+
     def test_corrupt_file_rejected_by_hash(self):
         trainer = self.trainer()
         self.commit(trainer)
@@ -734,6 +792,302 @@ class TrainingCellTest(unittest.TestCase):
             stream.write(b'corrupt')
         with self.assertRaisesRegex(IOError, '検証に失敗'):
             self.ns['create_training'](*self.args, require_cuda=False)
+
+    def make_notifier(self, posts, *,
+                      webhook='https://discord.com/api/webhooks/123456/test-token', post=None):
+        commit = {
+            'sha': 'a' * 40, 'short': 'aaaaaaa', 'message': 'feat: add notifications',
+            'url': 'https://github.com/pj-hoakari/yolo_person_finetuning_colab/commit/' + 'a' * 40,
+            'source': 'github-api', 'date': '2026-12-07T00:00:00Z',
+        }
+        instance = {
+            'runtime': 'Google Colab GPU', 'colab_release': '2026f',
+            'gpus': [{'index': 0, 'name': 'NVIDIA L4', 'memory_gb': 22.5, 'capability': '8.9'}],
+            'cpu_model': 'Intel(R) Xeon(R) CPU @ 2.20GHz', 'cpu_count': 2, 'ram_gb': 12.7,
+            'platform': 'Linux-6.1', 'python': '3.12.0', 'torch': '2.8.0',
+            'cuda': '12.6', 'ultralytics': '8.4.0',
+        }
+        settings = dict(epochs=20, imgsz=640, batch=8, workers=2, device=0, optimizer='AdamW',
+                        lr0=0.001, amp=True, patience=10, cos_lr=True, cls=0.75,
+                        mosaic=0.5, scale=0.3, close_mosaic=10)
+        collect = post or (lambda url, payload, timeout=10: posts.append(payload))
+        return self.ns['DiscordRunNotifier'](
+            webhook, run_name='test_run', run_dir=self.run, epochs=20,
+            settings=settings, commit=commit, instance=instance, post=collect)
+
+    def test_discord_notifications_include_commit_instance_epochs_and_parameters(self):
+        posts = []
+        notifier = self.make_notifier(posts)
+        self.run.mkdir(parents=True)
+        (self.run / 'latest.json').write_text(json.dumps({'completed_epochs': 3}))
+        started = SimpleNamespace(overrides={'resume': 'last.pt'}, epoch=3)
+        completed = SimpleNamespace(overrides={'resume': 'last.pt'}, epoch=19, stop=False,
+                                    best_fitness=0.5123,
+                                    metrics={'metrics/person_AP50-95': 0.5123,
+                                             'metrics/head_AP50-95': 0.421})
+        self.assertTrue(notifier.start(started))
+        self.assertTrue(notifier.complete(completed))
+        self.assertFalse(notifier.complete(completed))
+        try:
+            raise RuntimeError('学習が停止しました')
+        except RuntimeError as error:
+            self.assertTrue(notifier.fail(error, SimpleNamespace(epoch=4)))
+        self.assertEqual(len(posts), 3)
+        titles = [post['embeds'][0]['title'] for post in posts]
+        self.assertTrue(titles[0].startswith('🚀 学習を開始'))
+        self.assertTrue(titles[1].startswith('✅ 学習が完了'))
+        self.assertTrue(titles[2].startswith('❌ 学習に失敗'))
+        self.assertIn('3/20 エポック保存済み・4から再開', json.dumps(posts[0], ensure_ascii=False))
+        complete_text = json.dumps(posts[1], ensure_ascii=False)
+        self.assertIn('20/20 エポック完了', complete_text)
+        self.assertIn('person AP50-95: 0.5123', complete_text)
+        self.assertIn('head AP50-95: 0.4210', complete_text)
+        failure_text = json.dumps(posts[2], ensure_ascii=False)
+        self.assertIn('5エポック目で停止', failure_text)
+        self.assertIn('RuntimeError: 学習が停止しました', failure_text)
+        self.assertIn('発生箇所:', failure_text)
+        for post in posts:
+            text = json.dumps(post, ensure_ascii=False)
+            self.assertNotIn('test-token', text)
+            self.assertNotIn('https://discord.com/api/webhooks', text)
+            for expected in ('aaaaaaa', 'feat: add notifications', 'NVIDIA L4', '22.5 GB',
+                             'Intel(R) Xeon(R) CPU @ 2.20GHz', '12.7 GB RAM', 'Google Colab GPU',
+                             'epochs=20', 'imgsz=640', 'batch=8', 'lr0=0.001', 'amp=on'):
+                self.assertIn(expected, text)
+
+    def test_discord_send_failure_does_not_raise_or_stop_training(self):
+        def broken(url, payload, timeout=10):
+            raise OSError('network unavailable')
+
+        notifier = self.make_notifier([], post=broken)
+        output = io.StringIO()
+        with redirect_stdout(output):
+            self.assertFalse(notifier.start(SimpleNamespace(overrides={})))
+            self.assertFalse(notifier.complete(SimpleNamespace(epoch=19)))
+            self.assertFalse(notifier.fail(RuntimeError('boom')))
+        self.assertIn('Discord通知の送信に失敗', output.getvalue())
+
+    def test_missing_webhook_disables_notifications_without_raising(self):
+        output = io.StringIO()
+        with redirect_stdout(output):
+            notifier = self.ns['DiscordRunNotifier'](
+                '', run_name='test_run', run_dir=self.run, epochs=20)
+            self.assertFalse(notifier.start(SimpleNamespace()))
+        self.assertIn('Discord通知は無効', output.getvalue())
+
+    def test_webhook_loading_and_validation(self):
+        url = 'https://discord.com/api/webhooks/123456/test-token'
+        self.assertEqual(self.ns['validate_webhook_url'](url), url)
+        for invalid in ('http://discord.com/api/webhooks/1/x',
+                        'https://evil.example/api/webhooks/1/x',
+                        'https://discord.com/api/other/1/x', ''):
+            with self.subTest(url=invalid), self.assertRaises(ValueError):
+                self.ns['validate_webhook_url'](invalid)
+        find = self.ns['find_discord_webhook']
+        self.assertEqual(find(environ={'DISCORD_WEBHOOK_URL': url}), url)
+        drive_file = self.root / 'discord_webhook.txt'
+        drive_file.write_text(url + '\n')
+        self.assertEqual(find(environ={}, drive_file=drive_file), url)
+        self.assertEqual(find(environ={}, drive_file=self.root / 'missing.txt'), '')
+        with redirect_stdout(io.StringIO()):
+            notifier = self.make_notifier([], webhook='https://evil.example/api/webhooks/1/x')
+        self.assertFalse(notifier.enabled)
+
+    def test_webhook_post_sends_json_payload(self):
+        requests = []
+
+        class Response:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self):
+                return b''
+
+        def urlopen(request, timeout):
+            requests.append((request, timeout))
+            return Response()
+
+        url = 'https://discord.com/api/webhooks/123456/test-token'
+        with patch.object(self.ns['urllib'].request, 'urlopen', side_effect=urlopen):
+            self.ns['post_discord_webhook'](url, {'embeds': []})
+        request, timeout = requests[0]
+        self.assertEqual(request.full_url, url)
+        self.assertEqual(request.get_method(), 'POST')
+        self.assertEqual(json.loads(request.data), {'embeds': []})
+        self.assertEqual(request.get_header('Content-type'), 'application/json; charset=utf-8')
+        self.assertEqual(timeout, 10)
+
+    def test_commit_resolution_uses_github_api_and_manual_override(self):
+        fetch_calls = []
+
+        def fetch(url, headers, timeout):
+            fetch_calls.append((url, headers))
+            return [{'sha': 'b' * 40,
+                     'html_url': ('https://github.com/pj-hoakari/yolo_person_finetuning_colab/'
+                                  'commit/' + 'b' * 40),
+                     'commit': {'message': 'docs: update notebook\n\nbody',
+                                'committer': {'date': '2026-12-07T00:00:00Z'}}}]
+
+        resolved = self.ns['resolve_code_commit'](
+            'pj-hoakari/yolo_person_finetuning_colab', 'yolo_person_finetuning.ipynb',
+            allow_git=False, environ={}, fetch_json=fetch)
+        self.assertEqual(resolved['short'], 'bbbbbbb')
+        self.assertEqual(resolved['message'], 'docs: update notebook')
+        self.assertEqual(resolved['source'], 'github-api')
+        self.assertEqual(resolved['date'], '2026-12-07T00:00:00Z')
+        self.assertIn('path=yolo_person_finetuning.ipynb', fetch_calls[0][0])
+
+        manual = self.ns['resolve_code_commit'](
+            'pj-hoakari/yolo_person_finetuning_colab', 'yolo_person_finetuning.ipynb',
+            'c' * 40, allow_git=False, environ={},
+            fetch_json=lambda *args: self.fail('manual commit must not query GitHub'))
+        self.assertEqual(manual['short'], 'ccccccc')
+        self.assertEqual(manual['source'], 'manual')
+        self.assertEqual(manual['url'],
+                         'https://github.com/pj-hoakari/yolo_person_finetuning_colab/commit/' + 'c' * 40)
+
+    def test_commit_lookup_failure_is_reported_without_raising(self):
+        def fetch(url, headers, timeout):
+            raise OSError('API rate limit exceeded')
+
+        resolved = self.ns['resolve_code_commit'](
+            'pj-hoakari/yolo_person_finetuning_colab', 'yolo_person_finetuning.ipynb',
+            allow_git=False, environ={}, fetch_json=fetch)
+        self.assertEqual(resolved['sha'], '')
+        self.assertIn('API rate limit exceeded', resolved['error'])
+        self.assertIn('取得できませんでした', self.ns['format_commit_info'](resolved))
+
+    def test_instance_info_includes_gpu_cpu_ram_and_versions(self):
+        proc = self.root / 'proc'
+        proc.mkdir()
+        (proc / 'cpuinfo').write_text(
+            'processor\t: 0\nmodel name\t: Intel(R) Xeon(R) CPU @ 2.20GHz\n')
+        (proc / 'meminfo').write_text('MemTotal:       131072000 kB\n')
+
+        class Cuda:
+            is_available = staticmethod(lambda: True)
+            device_count = staticmethod(lambda: 1)
+            get_device_name = staticmethod(lambda index: 'NVIDIA L4')
+            get_device_properties = staticmethod(lambda index: SimpleNamespace(
+                total_memory=24 * 1024 ** 3, major=8, minor=9))
+
+        info = self.ns['collect_instance_info'](
+            cuda=Cuda, environ={'COLAB_RELEASE_TAG': '2026f'}, proc_dir=proc)
+        self.assertEqual(info['runtime'], 'Google Colab GPU')
+        self.assertEqual(info['gpus'][0]['memory_gb'], 24.0)
+        self.assertEqual(info['ram_gb'], 125.0)
+        text = self.ns['format_instance_info'](info)
+        for expected in ('NVIDIA L4', '24.0 GB', 'CC 8.9',
+                         'Intel(R) Xeon(R) CPU @ 2.20GHz', '125.0 GB RAM',
+                         'Google Colab GPU（2026f）', 'Python', 'torch', 'ultralytics 8.4.0'):
+            self.assertIn(expected, text)
+
+    def test_notified_training_sends_start_then_complete_and_writes_metadata(self):
+        events = []
+
+        class Notifier:
+            def start(self, trainer):
+                events.append(('start', trainer))
+
+            def complete(self, trainer):
+                events.append(('complete', trainer))
+
+            def fail(self, error, trainer):
+                events.append(('fail', str(error), trainer))
+
+        class Trainer:
+            def train(self):
+                events.append(('train',))
+
+        metadata_dir = self.root / 'metadata_run'
+        trainer = self.ns['run_training_notified'](
+            Trainer, Notifier(), metadata={'commit': {'short': 'abc1234'}},
+            metadata_dirs=(metadata_dir,))
+        self.assertIsInstance(trainer, Trainer)
+        self.assertEqual([event[0] for event in events], ['start', 'train', 'complete'])
+        stored = json.loads((metadata_dir / 'run_metadata.json').read_text())
+        self.assertEqual(stored['commit']['short'], 'abc1234')
+
+    def test_notified_training_reports_failure_and_reraises(self):
+        events = []
+
+        class Notifier:
+            def start(self, trainer):
+                events.append(('start', trainer))
+
+            def complete(self, trainer):
+                events.append(('complete', trainer))
+
+            def fail(self, error, trainer):
+                events.append(('fail', str(error), trainer))
+
+        class Trainer:
+            def train(self):
+                raise RuntimeError('training failed')
+
+        with self.assertRaisesRegex(RuntimeError, 'training failed'):
+            self.ns['run_training_notified'](Trainer, Notifier())
+        self.assertEqual([event[0] for event in events], ['start', 'fail'])
+        self.assertEqual(events[1][1], 'training failed')
+        self.assertIsInstance(events[1][2], Trainer)
+
+        events.clear()
+        with self.assertRaisesRegex(RuntimeError, 'creation failed'):
+            self.ns['run_training_notified'](
+                lambda: (_ for _ in ()).throw(RuntimeError('creation failed')), Notifier())
+        self.assertEqual([event[0] for event in events], ['fail'])
+        self.assertIsNone(events[0][2])
+
+    def test_completed_training_is_not_notified_again(self):
+        events = []
+
+        class Notifier:
+            def start(self, trainer):
+                events.append('start')
+
+            def complete(self, trainer):
+                events.append('complete')
+
+            def fail(self, error, trainer):
+                events.append('fail')
+
+        self.assertIsNone(self.ns['run_training_notified'](lambda: None, Notifier()))
+        self.assertEqual(events, [])
+
+    def test_notification_errors_do_not_interrupt_training(self):
+        events = []
+
+        class BadNotifier:
+            def start(self, trainer):
+                raise RuntimeError('start formatting failed')
+
+            def complete(self, trainer):
+                raise RuntimeError('complete formatting failed')
+
+            def fail(self, error, trainer):
+                raise RuntimeError('failure formatting failed')
+
+        class Trainer:
+            def train(self):
+                events.append('train')
+
+        class FailingTrainer(Trainer):
+            def train(self):
+                raise RuntimeError('training failed')
+
+        output = io.StringIO()
+        with redirect_stdout(output):
+            trainer = self.ns['run_training_notified'](Trainer, BadNotifier())
+            self.assertIsInstance(trainer, Trainer)
+            self.assertEqual(events, ['train'])
+            with self.assertRaisesRegex(RuntimeError, 'training failed'):
+                self.ns['run_training_notified'](FailingTrainer, BadNotifier())
+        self.assertIn('Discord開始通知を作成できませんでした', output.getvalue())
+        self.assertIn('Discord完了通知を作成できませんでした', output.getvalue())
+        self.assertIn('Discord失敗通知を作成できませんでした', output.getvalue())
 
     def test_archives_local_logs(self):
         logs = self.root / 'local_logs'
