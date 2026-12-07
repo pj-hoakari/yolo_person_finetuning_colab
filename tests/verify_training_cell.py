@@ -143,6 +143,7 @@ class TrainingCellTest(unittest.TestCase):
         self.assertTrue(trainer.overrides['cos_lr'])
         self.assertEqual(trainer.overrides['cls'], 0.75)
         self.assertEqual(trainer.overrides['mosaic'], 0.5)
+        self.assertEqual(trainer.overrides['scale'], 0.3)
         self.assertEqual(trainer.overrides['close_mosaic'], 10)
         self.assertEqual(trainer.overrides['shear'], 0.0)
         self.assertEqual(trainer.overrides['perspective'], 0.0)
@@ -172,15 +173,15 @@ class TrainingCellTest(unittest.TestCase):
                          create_training=lambda *args, **kwargs: calls.append((args, kwargs)))
         exec(compile(ast.Module(body=assignments, type_ignores=[]), 'settings', 'exec'), namespace)
         self.assertEqual(len(calls), 1)
-        self.assertEqual(calls[0][0][-1], 'yolo26n_person_head_v11')
+        self.assertEqual(calls[0][0][-1], 'yolo26n_person_head_v12')
         self.assertEqual(calls[0][1], dict(
             epochs=300, imgsz=640, batch=32, workers=8, device=0, amp=True,
             patience=10, single_cls=False, cos_lr=True,
-            cls=0.75, mosaic=0.5, close_mosaic=10, shear=0.0, perspective=0.0,
+            cls=0.75, mosaic=0.5, scale=0.3, close_mosaic=10, shear=0.0, perspective=0.0,
         ))
 
     def test_custom_common_args_are_saved_and_checked_on_resume(self):
-        options = dict(patience=7, cos_lr=False, cls=0.6, mosaic=0.25, close_mosaic=4,
+        options = dict(patience=7, cos_lr=False, cls=0.6, mosaic=0.25, scale=0.2, close_mosaic=4,
                        shear=2.0, perspective=0.0001, amp=False, device='cpu')
         trainer = self.trainer(**options)
         stored = json.loads((self.run / 'run_config.json').read_text())['train_args']
