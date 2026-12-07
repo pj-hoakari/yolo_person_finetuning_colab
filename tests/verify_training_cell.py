@@ -173,9 +173,9 @@ class TrainingCellTest(unittest.TestCase):
                          create_training=lambda *args, **kwargs: calls.append((args, kwargs)))
         exec(compile(ast.Module(body=assignments, type_ignores=[]), 'settings', 'exec'), namespace)
         self.assertEqual(len(calls), 1)
-        self.assertEqual(calls[0][0][-1], 'yolo26n_person_head_v12')
+        self.assertEqual(calls[0][0][-1], 'yolo26n_person_head_v13')
         self.assertEqual(calls[0][1], dict(
-            epochs=300, imgsz=640, batch=32, workers=8, device=0, amp=True,
+            epochs=100, imgsz=640, batch=32, workers=8, device=0, amp=True,
             patience=10, single_cls=False, cos_lr=True,
             cls=0.75, mosaic=0.5, scale=0.3, close_mosaic=10, shear=0.0, perspective=0.0,
         ))
