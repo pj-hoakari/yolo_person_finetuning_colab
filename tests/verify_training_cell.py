@@ -4,18 +4,26 @@ PyTorchとPyYAMLのある環境で python tests/verify_training_cell.py を実�
 Trainerは代替クラスを使用し、実モデルの学習・推論は実行しません。
 """
 import ast
+from contextlib import redirect_stdout
 from copy import deepcopy
 import csv
 from datetime import datetime, timezone, timedelta
 import hashlib
+import io
 import json
 import math
+import os
 from pathlib import Path
+import platform
 import shutil
 import tempfile
 from types import SimpleNamespace
+import time
+import traceback
 import unittest
 from unittest.mock import Mock, patch
+import urllib.parse
+import urllib.request
 import zipfile
 
 import torch
@@ -94,6 +102,8 @@ class TrainingCellTest(unittest.TestCase):
                      'test_run', 20, 640, 8, 2)
         self.ns = dict(torch=torch, yaml=yaml, Path=Path, hashlib=hashlib, json=json,
                        math=math, shutil=shutil, deepcopy=deepcopy, datetime=datetime,
+                       timezone=timezone, os=os, platform=platform,
+                       time=time, traceback=traceback, urllib=urllib,
                        sha256_file=sha256_file, atomic_text=atomic_text,
                        unwrap_model=lambda model: model,
                        ultralytics=SimpleNamespace(__version__='8.4.0'),
@@ -170,7 +180,8 @@ class TrainingCellTest(unittest.TestCase):
         calls = []
         namespace = dict(DATA_YAML=self.args[0], PRETRAINED_PATH=self.args[1],
                          DRIVE_RUNS_DIR=self.args[2], LOCAL_RUNS_DIR=self.args[3],
-                         create_training=lambda *args, **kwargs: calls.append((args, kwargs)))
+                         create_training=lambda *args, **kwargs: calls.append((args, kwargs)),
+                         run_training=lambda create: create())
         exec(compile(ast.Module(body=assignments, type_ignores=[]), 'settings', 'exec'), namespace)
         self.assertEqual(len(calls), 1)
         self.assertEqual(calls[0][0][-1], 'yolo26n_person_head_v13')
@@ -179,6 +190,19 @@ class TrainingCellTest(unittest.TestCase):
             patience=10, single_cls=False, cos_lr=True,
             cls=0.75, mosaic=0.5, scale=0.3, close_mosaic=10, shear=0.0, perspective=0.0,
         ))
+
+    def test_notification_settings_do_not_embed_a_webhook(self):
+        source = ''.join(next(cell for cell in NOTEBOOK['cells'] if cell.get('id') == 'training')['source'])
+        constants = {node.targets[0].id: ast.literal_eval(node.value)
+                     for node in ast.parse(source).body
+                     if isinstance(node, ast.Assign) and len(node.targets) == 1
+                     and isinstance(node.targets[0], ast.Name)
+                     and isinstance(node.value, ast.Constant)}
+        self.assertIs(constants['DISCORD_NOTIFY'], True)
+        self.assertEqual(constants['DISCORD_WEBHOOK_SECRET'], 'DISCORD_WEBHOOK_URL')
+        self.assertEqual(constants['SOURCE_REPO'], 'pj-hoakari/yolo_person_finetuning_colab')
+        self.assertEqual(constants['SOURCE_NOTEBOOK'], 'yolo_person_finetuning.ipynb')
+        self.assertEqual(constants['SOURCE_COMMIT'], '')
 
     def test_custom_common_args_are_saved_and_checked_on_resume(self):
         options = dict(patience=7, cos_lr=False, cls=0.6, mosaic=0.25, scale=0.2, close_mosaic=4,
@@ -734,6 +758,179 @@ class TrainingCellTest(unittest.TestCase):
             stream.write(b'corrupt')
         with self.assertRaisesRegex(IOError, '検証に失敗'):
             self.ns['create_training'](*self.args, require_cuda=False)
+
+    def notification_namespace(self):
+        self.ns.update({
+            'WEBHOOK_URL': 'https://discord.com/api/webhooks/123456/test-token',
+            'RUN_NAME': 'test_run',
+            'EPOCHS': 20,
+            'RUN': {
+                'name': 'test_run',
+                'dir': self.run,
+                'settings': 'epochs=20 imgsz=640 batch=8',
+                'commit': '[aaaaaaa](https://github.com/pj-hoakari/yolo_person_finetuning_colab/commit/'
+                          + 'a' * 40 + ') feat: add notifications',
+                'instance': 'GPU: NVIDIA L4 (22.5 GB) / CPU: Intel Xeon (2 vCPU) / RAM: 12.7 GB',
+            },
+        })
+        return self.ns
+
+    def test_discord_notifications_include_progress_commit_instance_and_settings(self):
+        self.notification_namespace()
+        self.run.mkdir(parents=True)
+        (self.run / 'latest.json').write_text(json.dumps({'completed_epochs': 3}))
+        messages = []
+
+        class Response:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self):
+                return b''
+
+        def urlopen(request, timeout):
+            messages.append(json.loads(request.data)['content'])
+            return Response()
+
+        trainer = SimpleNamespace(epoch=19, best_fitness=0.5123,
+                                  metrics={'metrics/person_AP50-95': 0.5123,
+                                           'metrics/head_AP50-95': 0.421})
+        with patch.object(self.ns['urllib'].request, 'urlopen', side_effect=urlopen):
+            self.ns['notify_discord']('start', trainer=SimpleNamespace(epoch=3))
+            self.ns['notify_discord']('complete', trainer=trainer, started_at=time.monotonic())
+            try:
+                raise RuntimeError('学習が停止しました')
+            except RuntimeError as error:
+                self.ns['notify_discord'](
+                    'failure', trainer=SimpleNamespace(epoch=4), error=error,
+                    started_at=time.monotonic())
+        self.assertEqual(len(messages), 3)
+        self.assertIn('🚀 学習を開始: test_run', messages[0])
+        self.assertIn('3/20 エポック保存済みから再開', messages[0])
+        self.assertIn('✅ 学習が完了: test_run', messages[1])
+        self.assertIn('20/20 エポック完了', messages[1])
+        self.assertIn('person AP50-95: 0.5123', messages[1])
+        self.assertIn('head AP50-95: 0.4210', messages[1])
+        self.assertIn('❌ 学習に失敗: test_run', messages[2])
+        self.assertIn('5エポック目で停止', messages[2])
+        self.assertIn('RuntimeError: 学習が停止しました', messages[2])
+        self.assertIn('発生箇所:', messages[2])
+        for message in messages:
+            for expected in ('設定: epochs=20', 'コミット: [aaaaaaa]',
+                             'インスタンス: GPU: NVIDIA L4', f'保存先: {self.run}'):
+                self.assertIn(expected, message)
+        self.assertIn('経過時間:', messages[1])
+        self.assertIn('経過時間:', messages[2])
+        self.assertNotIn('test-token', json.dumps(messages, ensure_ascii=False))
+
+    def test_notify_safely_swallows_webhook_errors(self):
+        self.notification_namespace()
+        output = io.StringIO()
+        with patch.object(self.ns['urllib'].request, 'urlopen', side_effect=OSError('network down')), \
+                redirect_stdout(output):
+            self.ns['notify_safely']('start', trainer=SimpleNamespace(epoch=0))
+        self.assertIn('Discord通知に失敗しました', output.getvalue())
+
+    def test_commit_summary_uses_github_api_and_manual_override(self):
+        responses = [json.dumps([{'sha': 'b' * 40,
+                                  'commit': {'message': 'docs: update notebook\n\nbody'}}]).encode()]
+
+        class Response:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self):
+                return responses.pop(0)
+
+        calls = []
+
+        def urlopen(request, timeout):
+            calls.append(request.full_url)
+            return Response()
+
+        repo = 'pj-hoakari/yolo_person_finetuning_colab'
+        with patch.object(self.ns['urllib'].request, 'urlopen', side_effect=urlopen):
+            summary = self.ns['commit_summary'](repo, 'yolo_person_finetuning.ipynb')
+            manual = self.ns['commit_summary'](repo, 'yolo_person_finetuning.ipynb', 'c' * 40)
+        self.assertEqual(
+            summary,
+            f'[bbbbbbb](https://github.com/{repo}/commit/{"b" * 40}) docs: update notebook')
+        self.assertIn('path=yolo_person_finetuning.ipynb', calls[0])
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(manual, f'[ccccccc](https://github.com/{repo}/commit/{"c" * 40})')
+
+    def test_commit_summary_reports_github_failure(self):
+        with patch.object(self.ns['urllib'].request, 'urlopen', side_effect=OSError('rate limited')):
+            summary = self.ns['commit_summary']('pj-hoakari/yolo_person_finetuning_colab',
+                                                'yolo_person_finetuning.ipynb')
+        self.assertIn('取得できませんでした', summary)
+        self.assertIn('rate limited', summary)
+
+    def test_instance_summary_includes_gpu_cpu_and_ram(self):
+        proc = self.root / 'proc'
+        proc.mkdir()
+        (proc / 'cpuinfo').write_text('processor: 0\nmodel name: Intel Xeon\n')
+        (proc / 'meminfo').write_text('MemTotal: 131072000 kB\n')
+
+        class Cuda:
+            is_available = staticmethod(lambda: True)
+            get_device_properties = staticmethod(lambda index: SimpleNamespace(
+                name='NVIDIA L4', total_memory=24 * 1024 ** 3))
+
+        summary = self.ns['instance_summary'](cuda=Cuda, proc_dir=proc)
+        for expected in ('GPU: NVIDIA L4 (24.0 GB)', 'CPU: Intel Xeon', '125.0 GB',
+                         'Python', 'torch', 'ultralytics'):
+            self.assertIn(expected, summary)
+
+    def test_settings_summary_includes_epochs_and_key_parameters(self):
+        summary = self.ns['settings_summary'](
+            {'epochs': 20, 'imgsz': 640, 'batch': 8, 'amp': True, 'unknown': 1})
+        self.assertEqual(summary, 'epochs=20 imgsz=640 batch=8 amp=True')
+
+    def test_run_training_notifies_start_complete_and_failure(self):
+        events = []
+        self.ns['notify_safely'] = lambda kind, **kwargs: events.append((kind, kwargs))
+
+        class Trainer:
+            def __init__(self, fail=False):
+                self.fail = fail
+                self.epoch = 0
+
+            def train(self):
+                if self.fail:
+                    raise RuntimeError('training failed')
+
+        trainer = self.ns['run_training'](Trainer)
+        self.assertIsInstance(trainer, Trainer)
+        self.assertEqual([event[0] for event in events], ['start', 'complete'])
+
+        events.clear()
+        with self.assertRaisesRegex(RuntimeError, 'training failed'):
+            self.ns['run_training'](lambda: Trainer(fail=True))
+        self.assertEqual([event[0] for event in events], ['start', 'failure'])
+
+        events.clear()
+        with self.assertRaisesRegex(RuntimeError, 'creation failed'):
+            self.ns['run_training'](
+                lambda: (_ for _ in ()).throw(RuntimeError('creation failed')))
+        self.assertEqual([event[0] for event in events], ['failure'])
+
+        events.clear()
+        self.assertIsNone(self.ns['run_training'](lambda: None))
+        self.assertEqual(events, [])
+
+    def test_webhook_secret_reads_environment_before_colab(self):
+        self.assertEqual(
+            self.ns['read_secret']('DISCORD_WEBHOOK_URL',
+                                   environ={'DISCORD_WEBHOOK_URL': ' https://example.test/hook '}),
+            'https://example.test/hook')
+        self.assertEqual(self.ns['read_secret']('MISSING_SECRET', environ={}), '')
 
     def test_archives_local_logs(self):
         logs = self.root / 'local_logs'
